@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 292" width="820" height="292" role="img" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<title>Transcription time by step, before and after the update</title>
+<rect width="820" height="292" rx="6" fill="#ffffff"/>
+<text x="20" y="30" font-size="16" font-weight="600" fill="#191919">Time to transcribe a piece, in seconds</text>
+<rect x="20" y="45" width="12" height="12" rx="2" fill="#257de0"/><text x="38" y="56" fill="#666666">Neural network</text>
+<rect x="160.0" y="45" width="12" height="12" rx="2" fill="#f47230"/><text x="178.0" y="56" fill="#666666">Scoring and decoding</text>
+<rect x="342.0" y="45" width="12" height="12" rx="2" fill="#00b894"/><text x="360.0" y="56" fill="#666666">Mel spectrogram</text>
+<line x1="214.0" y1="78" x2="214.0" y2="256" stroke="#e6e6e6"/><text x="214.0" y="274" text-anchor="middle" fill="#666666">0</text>
+<line x1="348.0" y1="78" x2="348.0" y2="256" stroke="#e6e6e6"/><text x="348.0" y="274" text-anchor="middle" fill="#666666">20</text>
+<line x1="482.0" y1="78" x2="482.0" y2="256" stroke="#e6e6e6"/><text x="482.0" y="274" text-anchor="middle" fill="#666666">40</text>
+<line x1="616.0" y1="78" x2="616.0" y2="256" stroke="#e6e6e6"/><text x="616.0" y="274" text-anchor="middle" fill="#666666">60</text>
+<line x1="750.0" y1="78" x2="750.0" y2="256" stroke="#e6e6e6"/><text x="750.0" y="274" text-anchor="middle" fill="#666666">80</text>
+<text x="20" y="126" font-weight="600" fill="#191919">Bach, BWV 849</text>
+<text x="202" y="104" text-anchor="end" fill="#666666">Before</text>
+<rect x="214.0" y="88" width="183.2" height="22" fill="#257de0"/>
+<rect x="399.2" y="88" width="69.6" height="22" fill="#f47230"/>
+<path d="M470.7 88h7.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-7.6z" fill="#00b894"/>
+<text x="490.3" y="104" font-weight="600" fill="#191919">40.1</text>
+<text x="202" y="138" text-anchor="end" fill="#666666">After</text>
+<rect x="214.0" y="122" width="144.5" height="22" fill="#257de0"/>
+<rect x="360.5" y="122" width="18.0" height="22" fill="#f47230"/>
+<path d="M380.6 122h0.5a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-0.5z" fill="#00b894"/>
+<text x="393.1" y="138" font-weight="600" fill="#191919">25.5</text>
+<text x="20" y="224" font-weight="600" fill="#191919">Ravel, Jeux d'eau</text>
+<text x="202" y="202" text-anchor="end" fill="#666666">Before</text>
+<rect x="214.0" y="186" width="360.1" height="22" fill="#257de0"/>
+<rect x="576.1" y="186" width="145.0" height="22" fill="#f47230"/>
+<path d="M723.1 186h21.3a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-21.3z" fill="#00b894"/>
+<text x="756.5" y="202" font-weight="600" fill="#191919">79.8</text>
+<text x="202" y="236" text-anchor="end" fill="#666666">After</text>
+<rect x="214.0" y="220" width="283.0" height="22" fill="#257de0"/>
+<rect x="499.0" y="220" width="38.9" height="22" fill="#f47230"/>
+<path d="M540.0 220h4.7a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-4.7z" fill="#00b894"/>
+<text x="556.7" y="236" font-weight="600" fill="#191919">50.0</text>
+</svg>

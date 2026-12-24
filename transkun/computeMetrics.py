@@ -41,16 +41,11 @@ def eval(args):
 
     # realign
     onsetDev = [d[1] for d in metrics["deviations"]]
-    offsetDev = [d[2] for d in metrics["deviations"]]
-    meanOnsetDev = sum(onsetDev)/len(onsetDev)
-    meanOffsetDev = sum(offsetDev)/len(offsetDev)
 
+    if alignOnset and len(onsetDev)>0:
+        medianOnsetDev = statistics.median(onsetDev)
+        maxDevOnset = max(max(onsetDev), -min(onsetDev))
 
-    medianOnsetDev = statistics.median(onsetDev)
-    maxDevOnset = max(max(onsetDev), -min(onsetDev))
-
-    if alignOnset:
-        
         for n in notesGT:
             n.start += maxDevOnset - medianOnsetDev
             n.end += maxDevOnset -medianOnsetDev
@@ -73,8 +68,9 @@ def eval(args):
         notesEst = Data.resolveOverlapping(notesEst)
 
 
-        # recompute
-    metrics = Evaluation.compareTranscription(notesEst, notesGT, splitPedal=True, computeDeviations= computeDeviations)
+    # recompute if the notes have been moved
+    if alignOnset or dither != 0.0:
+        metrics = Evaluation.compareTranscription(notesEst, notesGT, splitPedal=True, computeDeviations= computeDeviations, onset_tolerance = onsetTolerance)
 
     # for name in metrics:
     # print(metrics, audioName)
@@ -134,6 +130,8 @@ def main():
 
     filenames = filenamesFiltered
 
+    if len(filenames) == 0:
+        sys.exit("no MIDI file of {} has a counterpart with the same path in {}".format(estPath, gtPath))
 
     import tqdm
     if nProcess>1:
@@ -146,7 +144,7 @@ def main():
     else:
             metricsAll = list(
                     tqdm.tqdm(
-                    map(eval, [(_, estPath, gtPath, extendPedal, computeDeviations, pedalOffset, alignOnset, dither, extendPedalEs, onsetTolerancet) for _ in filenames]),
+                    map(eval, [(_, estPath, gtPath, extendPedal, computeDeviations, pedalOffset, alignOnset, dither, extendPedalEst, onsetTolerance) for _ in filenames]),
                     total = len(filenames)
                     ))
 
@@ -171,8 +169,11 @@ def main():
             devAll = sum(aggDict[key], [])
             dev_onset = np.array([_[1] for _ in devAll])
             dev_offset = np.array([_[2] for _ in devAll])
-            onset_result =  scipy.stats.anderson(dev_onset)
-            offset_result=  scipy.stats.anderson(dev_offset)
+            with warnings.catch_warnings():
+                # recent versions of scipy ask for a way to compute the p-value, which is not used here
+                warnings.simplefilter("ignore", FutureWarning)
+                onset_result =  scipy.stats.anderson(dev_onset)
+                offset_result=  scipy.stats.anderson(dev_offset)
             resultAgg["deviation_onset_normality"]= onset_result.statistic
             resultAgg["deviation_offset_normality"]= offset_result.statistic
 

@@ -28,10 +28,11 @@ def train(workerId, nWorker, filename, runSeed, args):
     if parallel:
         os.environ['MASTER_ADDR'] = args.master_addr
         os.environ['MASTER_PORT'] = args.master_port
-        dist.init_process_group('nccl', rank=workerId, world_size=nWorker)
+        dist.init_process_group('nccl' if torch.cuda.is_available() else 'gloo', rank=workerId, world_size=nWorker)
 
     device = torch.device("cuda:"+str(workerId%torch.cuda.device_count()) if torch.cuda.is_available() else "cpu")
-    torch.cuda.set_device(device)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     random.seed(workerId+int(time.time()))
     # torch.autograd.set_detect_anomaly(True)
     np.random.seed(workerId + int(time.time()))
@@ -61,10 +62,13 @@ def train(workerId, nWorker, filename, runSeed, args):
                                 max_lr= args.max_lr,
                                 weight_decay = args.weight_decay,
                                 nIter = args.nIter,
-                                conf = conf)
+                                conf = conf,
+                                initWeights = args.initWeights)
 
 
             save_checkpoint(filename, startEpoch, startIter, model,  lossTracker, best_state_dict, optimizer, lrScheduler)
+        elif args.initWeights is not None:
+            print("{} already exists: the training continues from it, --initWeights is ignored".format(filename))
 
     if parallel:
         dist.barrier()
@@ -83,6 +87,9 @@ def train(workerId, nWorker, filename, runSeed, args):
 
     dataset = Data.DatasetMaestro(datasetPath, datasetPicklePath)
     datasetVal = Data.DatasetMaestro(datasetPath, datasetPicklePath_val)
+
+    dataset.checkSamplingRate(conf.fs)
+    datasetVal.checkSamplingRate(conf.fs)
 
     print("#{} loaded".format(workerId))
 
@@ -113,6 +120,11 @@ def train(workerId, nWorker, filename, runSeed, args):
     if args.augment:
         augmentator = Data.AugmentatorAudiomentations(sampleRate=44100, noiseFolder = args.noiseFolder, convIRFolder = args.irFolder)
 
+    loaderOptions = {"num_workers": args.dataLoaderWorkers}
+    if args.dataLoaderWorkers>0:
+        # only accepted with worker processes
+        loaderOptions["prefetch_factor"] = max(4, args.dataLoaderWorkers)
+
     for epoc in range(startEpoch, 1000000):
         # average length will be chunkSize
         dataIter = Data.DatasetMaestroIterator(dataset, hopSize, chunkSize, seed = epoc*100+runSeed, augmentator = augmentator, notesStrictlyContained=False)
@@ -121,10 +133,12 @@ def train(workerId, nWorker, filename, runSeed, args):
             sampler = torch.utils.data.distributed.DistributedSampler(dataIter)
             sampler.set_epoch(epoc)
             # dataloader= torch.utils.data.DataLoader(dataIter, batch_size = batchSize, collate_fn = Data.collate_fn, num_workers=args.dataLoaderWorkers, sampler = sampler, drop_last = True, prefetch_factor = 3)
-            dataloader= torch.utils.data.DataLoader(dataIter, batch_size = batchSize, collate_fn = Data.collate_fn_batching, num_workers=args.dataLoaderWorkers, sampler = sampler, drop_last = True, prefetch_factor = max(4, args.dataLoaderWorkers))
+            dataloader= torch.utils.data.DataLoader(dataIter, batch_size = batchSize, collate_fn = Data.collate_fn_batching, sampler = sampler, drop_last = True, **loaderOptions)
         else:
-            dataloader= torch.utils.data.DataLoader(dataIter, batch_size = batchSize, collate_fn = Data.collate_fn_batching, num_workers=args.dataLoaderWorkers, shuffle=True, dropout_last=True, prefetch_factor = max(4, args.dataLoaderWorkers))
+            dataloader= torch.utils.data.DataLoader(dataIter, batch_size = batchSize, collate_fn = Data.collate_fn_batching, shuffle=True, drop_last=True, **loaderOptions)
 
+        if len(dataloader) == 0:
+            raise ValueError("the training set is smaller than a batch, use a smaller --batchSize")
 
         lossAll = []
 
@@ -146,21 +160,21 @@ def train(workerId, nWorker, filename, runSeed, args):
             model.train()
             optimizer.zero_grad()
 
-            totalBatch= torch.zeros(1).cuda()
-            totalLoss = torch.zeros(1).cuda()
-            totalLen = torch.zeros(1).cuda()
+            totalBatch= torch.zeros(1, device = device)
+            totalLoss = torch.zeros(1, device = device)
+            totalLen = torch.zeros(1, device = device)
 
 
-            totalGT= torch.zeros(1).cuda()
-            totalEst = torch.zeros(1).cuda()
-            totalCorrect = torch.zeros(1).cuda()
+            totalGT= torch.zeros(1, device = device)
+            totalEst = torch.zeros(1, device = device)
+            totalCorrect = torch.zeros(1, device = device)
 
-            totalGTFramewise = torch.zeros(1).cuda()
-            totalEstFramewise = torch.zeros(1).cuda()
-            totalCorrectFramewise = torch.zeros(1).cuda()
+            totalGTFramewise = torch.zeros(1, device = device)
+            totalEstFramewise = torch.zeros(1, device = device)
+            totalCorrectFramewise = torch.zeros(1, device = device)
 
-            totalSEVelocity = torch.zeros(1).cuda()
-            totalSEOF= torch.zeros(1).cuda()
+            totalSEVelocity = torch.zeros(1, device = device)
+            totalSEOF= torch.zeros(1, device = device)
 
 
 
@@ -380,6 +394,7 @@ if __name__ == '__main__':
     parser.add_argument('--weight_decay', default = 1e-4, type=float)
     parser.add_argument('--nIter', default= 180000,type = int)
     parser.add_argument('--modelConf', required=True, help = "the path to the model conf file")
+    parser.add_argument('--initWeights', required=False, help = "the path to a checkpoint from which the weights are taken when a new training starts, e.g., for fine-tuning. The model conf must be the one of this checkpoint")
     parser.add_argument('--augment',  action ="store_true", help="do data augmentation")
     parser.add_argument('--noiseFolder',  required = False)
     parser.add_argument('--irFolder',  required = False)

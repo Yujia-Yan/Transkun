@@ -123,6 +123,23 @@ class Spectrum(nn.Module):
 
         return result
 
+def melFilterBank(nFreq, f_min, f_max, n_mels, fs):
+    """
+    Triangular mel filters on the HTK scale, without normalization, with shape [nFreq, n_mels].
+    Same as torchaudio.functional.melscale_fbanks with its default options.
+    """
+    freqs = torch.linspace(0, fs//2, nFreq)
+
+    mel_min, mel_max = [2595*math.log10(1+ f/700) for f in (f_min, f_max)]
+    points = 700*(10**(torch.linspace(mel_min, mel_max, n_mels+2)/2595) - 1)
+
+    width = points[1:]- points[:-1]
+    slopes = points.unsqueeze(0) - freqs.unsqueeze(1)
+    down = -slopes[:, :-2]/width[:-1]
+    up = slopes[:, 2:]/width[1:]
+
+    return torch.clamp(torch.min(down, up), min = 0)
+
 class MelSpectrum(nn.Module):
     def __init__(self, windowSize, f_min, f_max, n_mels, fs, nExtraWins=0, log=False, eps = 1e-5, toMono=False):
         super().__init__()
@@ -131,14 +148,7 @@ class MelSpectrum(nn.Module):
         self.outputDim = n_mels
         self.nChannel = (nExtraWins+1)
 
-        import torchaudio
-        self.register_buffer("freq2mels", torchaudio.functional.melscale_fbanks( 
-                                                n_freqs = windowSize//2+1, 
-                                                f_min = f_min,
-                                                f_max = f_max,
-                                                n_mels = n_mels,
-                                                sample_rate = fs,
-                                                ))
+        self.register_buffer("freq2mels", melFilterBank(windowSize//2+1, f_min, f_max, n_mels, fs))
         self.log = log 
         self.eps = eps
 
@@ -153,13 +163,18 @@ class MelSpectrum(nn.Module):
 
         spectrogram = self.spectrogramExtractor(frames)
 
-        spectrogram = (spectrogram).abs().pow(2)
+        # most of the frequencies are above f_max, leave them out of the following steps
+        used = self.freq2mels.any(dim = -1).nonzero()
+        begin, end = int(used[0]), int(used[-1])+1
+
+        spectrogram = spectrogram.transpose(-1,-2)[..., begin:end]
+        spectrogram = spectrogram.real.square() + spectrogram.imag.square()
 
         if self.toMono and len(spectrogram.shape)>=4:
             spectrogram = spectrogram.mean(dim = -4, keepdim = True)
 
 
-        mel = (spectrogram.transpose(-1,-2)@ self.freq2mels).transpose(-1,-2)
+        mel = (spectrogram@ self.freq2mels[begin:end]).transpose(-1,-2)
 
         if self.log:
             # with normalization

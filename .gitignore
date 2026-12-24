@@ -1,5 +1,9 @@
 .pt
 .pickle
+
+# audio, references and results used by the scripts in tools/
+/local/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

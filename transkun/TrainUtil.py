@@ -6,6 +6,7 @@ import torch.nn as nn
 import numpy as np
 import copy
 from .LayersTransformer import LearnableSpatialPositionEmbedding
+from .Data import stackAudioSlices
 
 
 
@@ -45,6 +46,9 @@ def average_gradients(model, c = None, parallel = True):
             if param.requires_grad:
                     # print(param)
                     # print(param.shape)
+                if param.grad is None:
+                    # e.g., no note in the batch of this process, but the other ones expect a value
+                    param.grad = torch.zeros_like(param)
                 dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM)
                 # param.grad.data /= c 
     else:
@@ -52,8 +56,8 @@ def average_gradients(model, c = None, parallel = True):
         if c is None:
             c = 1
         for param in model.parameters():
-            if param.requires_grad:
-                param.grad.data /= c 
+            if param.requires_grad and param.grad is not None:
+                param.grad.data /= c
 
 def load_state_dict_tolerant(model, state_dict):
     model_dict =model.state_dict()
@@ -64,6 +68,25 @@ def load_state_dict_tolerant(model, state_dict):
     model_dict.update(pretrained_dict)
     # 3. load the new state dict
     model.load_state_dict(model_dict)
+
+
+def load_initial_weights(model, filename, device):
+    """ start from the weights of another checkpoint, e.g., one that has been published """
+    checkpoint = torch.load(filename, map_location = device)
+    if "best_state_dict" in checkpoint:
+        state_dict = checkpoint["best_state_dict"]
+    else:
+        state_dict = checkpoint["state_dict"]
+
+    model_dict = model.state_dict()
+    for name in model_dict:
+        if name not in state_dict:
+            print("Warning: {} is not in {}, it is initialized randomly".format(name, filename))
+        elif state_dict[name].shape != model_dict[name].shape:
+            raise ValueError("{} does not fit the model: {} has the shape {} instead of {}. The model conf must be the one of these weights".format(
+                filename, name, list(state_dict[name].shape), list(model_dict[name].shape)))
+
+    load_state_dict_tolerant(model, state_dict)
 
 
 def save_checkpoint(filename, epoch, nIter, model,  lossTracker, best_state_dict, optimizer, lrScheduler):
@@ -117,13 +140,17 @@ def initializeCheckpoint(Model,
                          max_lr,
                          weight_decay,
                          nIter,
-                         conf):
+                         conf,
+                         initWeights = None):
 
     # conf = Model.Config()
     # if confDict is not None:
         # conf.__dict__ = confDict
 
     model = Model(conf).to(device)
+
+    if initWeights is not None:
+        load_initial_weights(model, initWeights, device)
 
     optimizerGroup = getOptimizerGroup(model)
 
@@ -235,8 +262,7 @@ def doValidation(model, dataset, parallel, device):
     with torch.no_grad():
         for idx, batch in enumerate(dataset):
             notesBatch = [sample["notes"] for sample in batch]
-            audioSlices = torch.stack(
-                    [torch.from_numpy(sample["audioSlice"]) for sample in batch], dim = 0) . to(device)
+            audioSlices = stackAudioSlices(batch).to(device)
 
             result = computeMetrics(model, audioSlices, notesBatch)
             resultAll.append(result)
@@ -254,7 +280,7 @@ def doValidation(model, dataset, parallel, device):
     if parallel:
         import torch.distributed as dist
 
-        result = torch.Tensor([logPAgg, lengthAgg, nGT,nEst, nCorrect]).cuda()
+        result = torch.Tensor([logPAgg, lengthAgg, nGT,nEst, nCorrect]).to(device)
         dist.all_reduce(result.data)
         logPAgg = float(result[0])
         lengthAgg = float(result[1])
@@ -264,9 +290,10 @@ def doValidation(model, dataset, parallel, device):
 
      
     meanNLLPerSecond = -logPAgg/lengthAgg
-    precision = nCorrect/nEst
-    recall = nCorrect/nGT
-    f1 = 2* precision*recall/(precision+recall)              
+    # a model at the beginning of its training may not find any note
+    precision = nCorrect/nEst if nEst>0 else 0.0
+    recall = nCorrect/nGT if nGT>0 else 0.0
+    f1 = 2* precision*recall/(precision+recall) if nCorrect>0 else 0.0
 
 
     return {"meanNLL": meanNLLPerSecond, "precision": precision, "recall":recall, "f1": f1}

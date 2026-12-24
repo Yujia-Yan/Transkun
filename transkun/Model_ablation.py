@@ -736,7 +736,7 @@ class TransKun(torch.nn.Module):
 
 
 
-    def transcribe(self, x, stepInSecond = 10, segmentSizeInSecond = 20, discardSecondHalf=False):
+    def transcribe(self, x, stepInSecond = 10, segmentSizeInSecond = 20, discardSecondHalf=False, onProgress = None):
 
 
 
@@ -757,7 +757,12 @@ class TransKun(torch.nn.Module):
         stepSize = math.ceil(stepInSecond*self.fs/self.hopSize)*self.hopSize
         segmentSize = math.ceil(segmentSizeInSecond*self.fs)
 
-        for i in range(0, nSample, stepSize):
+        begins = range(0, nSample, stepSize)
+
+        if onProgress is not None:
+            onProgress(0, len(begins))
+
+        for idx, i in enumerate(begins):
             # t1 = time.time()
 
             j = min(i+ segmentSize, nSample)
@@ -803,6 +808,8 @@ class TransKun(torch.nn.Module):
 
             eventsAll.extend(curEvents)
 
+            if onProgress is not None:
+                onProgress(idx+1, len(begins))
 
         # check overlapping of eventsAll after adding the refined position
 

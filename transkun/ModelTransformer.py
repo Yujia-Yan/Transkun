@@ -3,11 +3,13 @@ import torch.nn.functional as F
 import torch.nn as nn
 import torch.utils.checkpoint
 import math
+import warnings
 from .Data import *
 from .Util import *
 import torch.distributed as dist
 from .Evaluation import *
 from .LayersTransformer import *
+from .Stitching import joinSegments
 from collections import defaultdict
 
 
@@ -148,8 +150,9 @@ class TransKun(torch.nn.Module):
 
                 
 
-    def processFramesBatch(self, framesBatch):
-        
+    def computeContext(self, framesBatch, posEmbedCache = None):
+        """ the output of the network, with shape [nBatch, nSym, nStep, size] """
+
         nBatch = framesBatch.shape[0]
         # nChannel = framesBatch.shape[1]
         # print(framesBatch.shape)
@@ -173,7 +176,14 @@ class TransKun(torch.nn.Module):
         # now with shape [nBatch* nAudioChannel, nStep, NFreq, nChannel]
 
 
-        ctx = self.backbone(featuresBatch, outputIndices = torch.tensor(self.targetMIDIPitch, device = featuresBatch.device))
+        ctx = self.backbone(featuresBatch, outputIndices = torch.tensor(self.targetMIDIPitch, device = featuresBatch.device), posEmbedCache = posEmbedCache)
+
+        return ctx
+
+
+    def processFramesBatch(self, framesBatch, posEmbedCache = None):
+
+        ctx = self.computeContext(framesBatch, posEmbedCache)
 
         # construct pairwise score matrix
 
@@ -472,7 +482,7 @@ class TransKun(torch.nn.Module):
         velocityBatch= torch.tensor(velocityBatch, dtype =torch.long, device = device)
 
         ofRefinedGTBatch = sum(ofRefinedGTBatch, [] )
-        ofRefinedGTBatch = torch.tensor(ofRefinedGTBatch, device = device, dtype = torch.float)
+        ofRefinedGTBatch = torch.tensor(ofRefinedGTBatch, device = device, dtype = torch.float).view(-1, 2)
         # compare p velocity with ofValue
 
 
@@ -505,7 +515,6 @@ class TransKun(torch.nn.Module):
         symIdx_all = []
         scatterIdx_all = []
         device = ctxBatch.device
-        T = ctxBatch.shape[-2]
 
         for idx, curIntervals in enumerate(intervalsBatch):
             nIntervals =len(sum(curIntervals, []))
@@ -518,11 +527,16 @@ class TransKun(torch.nn.Module):
                 indices = torch.tensor(sum(curIntervals, []), dtype =torch.long, device = device)
                 # print(len(symIdx), len(indices[:,0]))
 
-                ctx_a = ctxBatch[idx].flatten(0,1).index_select(dim = 0, index = indices[:, 0]+ symIdx*T)
-                ctx_b = ctxBatch[idx].flatten(0,1).index_select(dim = 0, index = indices[:, 1]+ symIdx*T)
+                ctx_a = ctxBatch[idx][symIdx, indices[:, 0]]
+                ctx_b = ctxBatch[idx][symIdx, indices[:, 1]]
 
                 ctx_a_all.append(ctx_a)
                 ctx_b_all.append(ctx_b)
+
+        if len(symIdx_all) == 0:
+            # no interval at all
+            empty = torch.zeros(0, dtype = torch.long, device = device)
+            return ctxBatch.new_zeros(0, ctxBatch.shape[-1]), ctxBatch.new_zeros(0, ctxBatch.shape[-1]), empty, empty
 
         ctx_a_all = torch.cat(ctx_a_all, dim = 0)
         ctx_b_all = torch.cat(ctx_b_all, dim = 0)
@@ -534,10 +548,9 @@ class TransKun(torch.nn.Module):
 
 
 
-    def transcribeFrames(self,framesBatch, forcedStartPos= None, velocityCriteron = "hamming", onsetBound = None, lastFrameIdx = None):
+    def transcribeFrames(self,framesBatch, forcedStartPos= None, velocityCriteron = "hamming", onsetBound = None, lastFrameIdx = None, posEmbedCache = None):
         device = framesBatch.device
         nBatch=  framesBatch.shape[0]
-        crfBatch, ctxBatch = self.processFramesBatch(framesBatch)
         nSymbols = len(self.targetMIDIPitch)
         nFrame = framesBatch.shape[-2]
 
@@ -545,8 +558,14 @@ class TransKun(torch.nn.Module):
             lastFrameIdx = nFrame-1
 
 
-
-        path = crfBatch.decode(forcedStartPos = forcedStartPos, forward=False)
+        if device.type == "cpu" and self.useInnerProductScorer and self.scorer.lengthScaling == "linear":
+            # same result, without the table of all scores that is slow to fill and to read on a CPU
+            ctxBatch = self.computeContext(framesBatch, posEmbedCache)
+            q, k, diag = [_.flatten(0,1) for _ in self.scorer.project(ctxBatch)]
+            path = CRF.decodeInnerProduct(q, k, diag.squeeze(-1), forcedStartPos = forcedStartPos)
+        else:
+            crfBatch, ctxBatch = self.processFramesBatch(framesBatch, posEmbedCache)
+            path = crfBatch.decode(forcedStartPos = forcedStartPos, forward=False)
 
         assert(nSymbols*nBatch == len(path))
 
@@ -726,12 +745,24 @@ class TransKun(torch.nn.Module):
 
 
 
-    def transcribe(self, x, stepInSecond = None, segmentSizeInSecond = None, discardSecondHalf=False, mergeIncompleteEvent = True):
+    def transcribe(self, x, stepInSecond = None, segmentSizeInSecond = None, discardSecondHalf=False, mergeIncompleteEvent = True, onProgress = None):
+        """
+        x -- the audio, with shape [nSample, nChannel]
+        onProgress -- a function called with the number of segments that are done, and their total number
+        """
 
-
-        if stepInSecond is None and segmentSizeInSecond is None:
+        if stepInSecond is None:
             stepInSecond = self.segmentHopSizeInSecond
+        if segmentSizeInSecond is None:
             segmentSizeInSecond = self.segmentSizeInSecond
+
+        if not 0 < stepInSecond <= segmentSizeInSecond:
+            raise ValueError("the segment hop size ({}s) must be positive and not larger than the segment size ({}s)".format(
+                stepInSecond, segmentSizeInSecond))
+
+        if segmentSizeInSecond < self.segmentSizeInSecond:
+            warnings.warn("the model has been trained with segments of {} s, it misses many notes with segments of {} s".format(
+                self.segmentSizeInSecond, segmentSizeInSecond))
 
         x= x.transpose(-1,-2)
 
@@ -739,15 +770,19 @@ class TransKun(torch.nn.Module):
         # x = (x-x.mean())/(x.std()+1e-8)
 
         padTimeBegin = (segmentSizeInSecond-stepInSecond)
+        audioEnd = math.ceil(padTimeBegin*self.fs)+ x.shape[-1]
 
         x = F.pad(x, (math.ceil(padTimeBegin*self.fs), math.ceil(self.fs* (padTimeBegin))))
 
         nSample = x.shape[-1]
         
 
-        eventsAll= []
+        # the events of each segment with the time at which it begins
+        segments = []
 
-        eventsByType= defaultdict(list)
+        # the position embeddings are the same for all segments
+        posEmbedCache = {}
+
         startFrameIdx = math.floor(padTimeBegin*self.fs/self.hopSize)
         startPos = [startFrameIdx]* len(self.targetMIDIPitch)
         # startPos =None
@@ -755,7 +790,13 @@ class TransKun(torch.nn.Module):
         stepSize = math.ceil(stepInSecond*self.fs/self.hopSize)*self.hopSize
         segmentSize = math.ceil(segmentSizeInSecond*self.fs)
 
-        for i in range(0, nSample, stepSize):
+        # leave out the segments that only contain the silence added after the audio
+        begins = [i for i in range(0, nSample, stepSize) if i==0 or i<audioEnd]
+
+        if onProgress is not None:
+            onProgress(0, len(begins))
+
+        for i in begins:
             # t1 = time.time()
 
             j = min(i+ segmentSize, nSample)
@@ -778,11 +819,12 @@ class TransKun(torch.nn.Module):
             # # print(startPos)
             # startPos = None
             if discardSecondHalf:
-                onsetBound = stepSize
+                # in frames, as the positions of the events
+                onsetBound = stepSize//self.hopSize
             else:
                 onsetBound = None
 
-            curEvents, lastP = self.transcribeFrames(curFrames.unsqueeze(0), forcedStartPos = startPos, velocityCriteron = "hamming", onsetBound= onsetBound, lastFrameIdx = lastFrameIdx)
+            curEvents, lastP = self.transcribeFrames(curFrames.unsqueeze(0), forcedStartPos = startPos, velocityCriteron = "hamming", onsetBound= onsetBound, lastFrameIdx = lastFrameIdx, posEmbedCache = posEmbedCache)
             curEvents = curEvents[0]
 
 
@@ -800,45 +842,12 @@ class TransKun(torch.nn.Module):
                 # print(e.start, e.end, e.pitch, e.hasOnset, e.hasOffset)
 
 
-            for e in curEvents:
-                if mergeIncompleteEvent:
-                    if len(eventsByType[e.pitch])>0:
-                        last_e = eventsByType[e.pitch][-1]
+            segments.append((beginTime, curEvents))
 
-                        # test if e overlap with the last event 
-                        if e.start < last_e.end:
+            if onProgress is not None:
+                onProgress(len(segments), len(begins))
 
-
-                            if e.hasOnset: #and e.hasOffset:
-                                eventsByType[e.pitch][-1] = e
-                            else:
-                                # merge two events
-                                eventsByType[e.pitch][-1].hasOffset = e.hasOffset
-                                eventsByType[e.pitch][-1].end = max(e.end, last_e.end)
-                                # eventsByType[e.pitch][-1].end = max(e.end, last_e.end)
-
-                            continue
-
-
-                if e.hasOnset:
-                    eventsByType[e.pitch].append(e)
-            
-
-
-            eventsAll.extend(curEvents)
-
-        # handling incomplete events in the last segment
-        for eventType in eventsByType:
-            if len(eventsByType[eventType])>0:
-                eventsByType[eventType][-1].hasOffset = True
-
-        # flatten all events
-        eventsAll = sum(eventsByType.values(), [])
-
-
-
-        # post filtering
-        eventsAll = [n for n in eventsAll if n.hasOffset]
+        eventsAll = joinSegments(segments, mergeIncompleteEvent)
 
         eventsAll = resolveOverlapping(eventsAll)
 

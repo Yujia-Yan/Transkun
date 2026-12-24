@@ -18,11 +18,21 @@ This repo contains code for following papers for transcribing expressive piano p
 pip3 install transkun
 ```
 
+Reading audio files requires [ffmpeg](https://ffmpeg.org), which has to be in the `PATH`:
+
+| | |
+|---|---|
+| Windows | `winget install Gyan.FFmpeg` |
+| macOS | `brew install ffmpeg` |
+| Debian, Ubuntu | `sudo apt install ffmpeg` |
+
 The pip package provides a quick command for transcribing piano performance audio into midi:
 
 ```bash
 $ transkun input.mp3 output.mid
 ```
+
+The input can have any format supported by ffmpeg: mp3, wav, flac, m4a, ogg...
 
 with cuda:
 
@@ -34,6 +44,24 @@ $ transkun input.mp3 output.mid --device cuda
 Be cautious that the convention for the piano transcription task in previous works is extending all notes by sustain pedal durations. For more checkpoints, e.g, those reported in the paper, see [Model Cards](#model-cards)
 
 **Colab Notebook** [Colab](https://colab.research.google.com/drive/1XuFNdYbcHBy3OyGCmtt2UGa2-PXjkJeo?usp=sharing)
+
+## December 2026 update
+
+Contributed by [leo-grnd](https://github.com/leo-grnd). The model and its weights are the same, but the code around them has been improved:
+
+* **Faster and lighter**: on a CPU, a transcription is 1.6 times faster and needs a third less memory.
+* **Better pedals**: a pedal that is held for a long time is no longer lost between two segments of the audio.
+* **Easier to install**: it works with recent versions of Python, needs fewer packages, and reads any audio format.
+* **Easier to use in other programs**: [from Python](#transcribing-from-python) with a single function, or [without PyTorch](#using-the-model-without-pytorch) through ONNX.
+
+| Ravel, Jeux d'eau (5 minutes), on a laptop CPU | Before | After |
+|---|---|---|
+| Time | 79.8 s | **50.0 s** |
+| Peak memory | 1.57 GB | **1.06 GB** |
+| Sustain pedal, onset F1 | 91.82 | **92.16** |
+| Note onset F1 | 98.35 | 98.35 |
+
+All the measurements, on 10 pieces, are in [Results.md](Results.md).
 
 ## Overview
 
@@ -60,7 +88,7 @@ This code includes an neural semi-CRF module that is optimized for the problem d
 Here is a minimal example for using this module:
 
 ```python
-import CRF
+from transkun import CRF
 import torch
 
 T = 200
@@ -69,10 +97,10 @@ NBatch = 4
 # representing the score for the interval [TBegin, TEnd]
 # dimensions: [TEnd, TBegin, NBatch]
 # only the lower triangular part is used
-score = ((torch.randn(T,  T, NBatch))).cuda()
+score = torch.randn(T,  T, NBatch)
 
 # representing the score for being not an interval, dimensions [TBegin, TBegin+1]
-noiseScore= ((torch.randn(T-1,  NBatch))).cuda()
+noiseScore= torch.randn(T-1,  NBatch)
 
 # a list of list of non-overlapping intervals
 intervals = [
@@ -113,7 +141,7 @@ options:
   --segmentHopSize SEGMENTHOPSIZE
                         The segment hopsize for processing the entire audio file (s), DEFAULT: the value defined in model conf
   --segmentSize SEGMENTSIZE
-                        The segment size for processing the entire audio file (s), DEFAULT: the value defined in model conf
+                        The segment size for processing the entire audio file (s), DEFAULT: the value defined in model conf. The model misses many notes when it is smaller
 
 ```
 
@@ -122,6 +150,34 @@ This script can also be used directly as the command line command 'transkun' if 
 ```bash
 $ transkun input.mp3 output.mid
 ```
+
+On a laptop CPU (Intel Core Ultra 5 135H), transcribing 2 minutes of music takes 20 seconds and less than 1 GB of memory.
+
+### Transcribing from Python
+
+```python
+from transkun.transcribe import loadModel, transcribeFile, writeMidi
+
+# load the model once, then use it for all the files. For cuda: loadModel(device="cuda")
+model = loadModel()
+
+def onProgress(done, total):
+    print("{} of {} segments".format(done, total))
+
+notes = transcribeFile("input.mp3", model, onProgress=onProgress)
+
+for note in notes:
+    # times are in seconds. A negative pitch is a pedal: -64 is the sustain pedal, -67 is the soft pedal
+    print(note.start, note.end, note.pitch, note.velocity)
+
+writeMidi(notes).write("output.mid")
+```
+
+`transcribeAudio(samples, samplingRate, model)` does the same for samples that are already in memory, as a numpy array of 32 bit floats with shape `[nSample, nChannel]`.
+
+### Using the model without PyTorch
+
+The model can be exported to ONNX, for using it in other languages or with other runtimes. See [docs/ONNX.md](docs/ONNX.md).
 
 ## Model Cards
 
@@ -148,13 +204,15 @@ $ transkun input.mp3 output.mid
 
 ### Converting to the same sampling rate
 
-We assume the data contains only the same sampling rate 44100hz. Therefore for the maestro dataset it is necessary to perform sampling rate conversion to 44100hz for the last two years (2017 and 2018) .  
+We assume the data contains only the same sampling rate 44100hz. Therefore for the maestro dataset it is necessary to perform sampling rate conversion to 44100hz for the last two years (2017 and 2018) . The training script stops when a file has another sampling rate.
+
+The audio files have to be .wav files, mono or stereo, with samples of 8, 16, 24 or 32 bits, or in floating point.
 
 ### Generating metadata files
 
 Assuming all audio files have already been converted to the same sampling rate, we iterate the entire dataset to combine the groundtruth midi and metadata into a single file.
 
-The following script will generate train.pt, val.pt and test.pt
+The following script will generate train.pickle, val.pickle and test.pickle
 
 ```bash
 python3 -m transkun.createDatasetMaestro -h
@@ -170,9 +228,15 @@ optional arguments:
   --noPedalExtension  Do not perform pedal extension according to the sustain pedal
 ```
 
-This command will generate train.pt, dev.pt, test.pt in the outputPath.
+This command will generate train.pickle, val.pickle and test.pickle in the outputPath.
 
 ## Training
+
+Training needs a few more packages, run this command in a copy of this repo:
+
+```bash
+pip3 install -e ".[train]"
+```
 
 After generating the metadata files, we can perform training using the dataset. During training, the audio waveforms will be fetched directly from the original .wav files.
 
@@ -188,6 +252,18 @@ Then we call the training script.
 ```bash
 python3 -m transkun.train -h
 ```
+
+### Fine-tuning
+
+A new training can start from existing weights with `--initWeights`, with the model conf that was used for these weights. For example, for the checkpoint shipped with the code:
+
+```bash
+python3 -m transkun.train checkpoint/finetuned.pt --nProcess 1 \
+    --initWeights transkun/pretrained/2.0.pt --modelConf transkun/pretrained/2.0.conf \
+    --datasetPath DATASET --datasetMetaFile_train DATASET/train.pickle --datasetMetaFile_val DATASET/val.pickle
+```
+
+This checkpoint is trained without pedal extension, so the metadata should be generated with `--noPedalExtension`. The learning rate can be lowered with `--max_lr`. The result can be used with `transkun --weight checkpoint/finetuned.pt --conf transkun/pretrained/2.0.conf`.
 
 ## The Evaluation Module
 
@@ -233,7 +309,7 @@ This command can also be used directly as the command line script 'transkunEval'
 
 ### Ploting the empirical cumulative distribution function to visualize the onset/offset accuracy
 
-Use the following script to plot the ECDF curve for onset/offset deviations:
+Use the following script to plot the ECDF curve for onset/offset deviations. It needs matplotlib and seaborn, which are installed with `pip3 install -e ".[plot]"`:
 
 ```bash
 usage: plotDeviation.py [-h] [--labels [LABELS ...]] [--offset] [--T T] [--output [OUTPUT]] [--noDisplay] [--cumulative] [--absolute] [--targetPitch TARGETPITCH]
@@ -261,7 +337,34 @@ options:
 
 ![loading-ag-1328](./assets/exampleDev.png)
 
-### Citation
+## Development
+
+```bash
+pip3 install -e ".[test,train,onnx]"
+python3 -m pytest tests
+```
+
+The tests need neither audio files nor a GPU. The tests of the training and of the ONNX export are skipped when their packages are not installed.
+
+The scripts in `tools` are for checking the effect of a change on real recordings. Put audio files in `local/recordings`, and audio files with their groundtruth MIDI files in `local/scored`, with the same name. The folder `local` is ignored by git.
+
+```bash
+# before the change: save the transcriptions
+python3 tools/compare_reference.py --save
+
+# after the change: list the events that are different, in 3 excerpts of 30 s or in the whole files
+python3 tools/compare_reference.py --quick
+python3 tools/compare_reference.py --full
+
+# F1 scores of the saved transcriptions, then of those of the last comparison
+python3 tools/score.py
+python3 tools/score.py local/current
+
+# speed and memory. With several versions of the code, the first one is the baseline
+python3 tools/benchmark.py input.mp3 --package FOLDER_OF_THE_OLD_CODE .
+```
+
+## Citation
 
 If you find this repository helpful, please consider citing:
 

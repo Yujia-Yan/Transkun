@@ -1,3 +1,4 @@
+import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -8,8 +9,15 @@ from typing import List,Tuple, Optional
     Author: Yujia Yan
 """
 
+def compileIfSupported(f):
+    # torch.jit.script is not supported from Python 3.14, the functions of this file work without it
+    if sys.version_info >= (3, 14):
+        return f
+    return torch.jit.script(f)
+
+
      
-@torch.jit.script
+@compileIfSupported
 def viterbiBackward(score, noiseScore, forcedStartPos: Optional[List[int]]=None):
     # score: [nEndPos,  nBeginPos, nBatch]
     # noiseScore: [nEndPos-1, nBatch]
@@ -103,7 +111,7 @@ def viterbiBackward(score, noiseScore, forcedStartPos: Optional[List[int]]=None)
 
     return result
      
-@torch.jit.script
+@compileIfSupported
 def viterbi(score, noiseScore, forcedStartPos: Optional[List[int]]=None):
     # score: [nEndPos,  nBeginPos, nBatch]
     # noiseScore: [nEndPos-1, nBatch]
@@ -203,7 +211,7 @@ def viterbi(score, noiseScore, forcedStartPos: Optional[List[int]]=None):
 
 
 
-@torch.jit.script
+@compileIfSupported
 def computeLogZ(score, noiseScore):
     # [nEndPos,  nBeginPos, nBatch]
     assert(len(score.shape) == 3)
@@ -246,7 +254,7 @@ def computeLogZ(score, noiseScore):
     return vFinal
 
 # the autodiff backward is too slow, let write our own
-@torch.jit.script
+@compileIfSupported
 def forward_backwardOld(score, noiseScore):
     # [nEndPos,  nBeginPos, nBatch]
     assert(len(score.shape) == 3)
@@ -371,7 +379,7 @@ def forward_backwardOld(score, noiseScore):
     return logZ, grad, gradNoise
 
 
-@torch.jit.script
+@compileIfSupported
 def forward_backward(score, noiseScore):
     # [nEndPos,  nBeginPos, nBatch]
     assert(len(score.shape) == 3)
@@ -475,7 +483,7 @@ class ComputeLogZFasterGrad(torch.autograd.Function):
 computeLogZFasterGrad = ComputeLogZFasterGrad.apply
 
 
-@torch.jit.script
+@compileIfSupported
 def evalPathSlow(intervals: List[List[Tuple[int, int]]], score, noiseScore):
     # the naive version
     # print(intervals)

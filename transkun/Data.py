@@ -5,7 +5,7 @@ import numpy as np
 from pathlib import Path
 import time
 import os
-import wave
+import struct
 
 import json
 import pretty_midi
@@ -202,14 +202,7 @@ def resolveOverlapping(note_events):
         # print("overlappingOnsetOffset", note_event)
 
     # remove all notes that has start == end
-    n1 = len(ex_note_events)
-    error_notes = [n for n in ex_note_events if not n.start<n.end]
     ex_note_events = [n for n in ex_note_events if n.start<n.end]
-    n2 = len(ex_note_events)
-    if n1!=n2:
-        print("!!!!!!!!!!!!!!!!!!!!!!!!!")
-        print(error_notes)
-
 
     validateNotes(ex_note_events)
     return ex_note_events
@@ -229,23 +222,111 @@ def validateNotes(notes):
 
 
 def createIndexEvents(eventList):
-    from ncls import FNCLS
-    # internally uses ncls package
-    starts = np.array([_.start for _ in eventList])
-    ends = np.array([_.end for _ in eventList])
+    starts = np.array([_.start for _ in eventList], dtype = np.double)
+    ends = np.array([_.end for _ in eventList], dtype = np.double)
 
-    index = FNCLS(starts, ends, np.arange(len(eventList)))
-
-    return index
+    return starts, ends
 
 
 def querySingleInterval(start, end, index):
-    starts = np.array([start], dtype = np.double)
-    ends = np.array([end], dtype = np.double)
-    queryIds = np.array([0])
-    r_id, r_loc = index.all_overlaps_both(starts, ends, queryIds)
+    """ the indices of the events that overlap with the given interval, in order """
+    starts, ends = index
 
-    return r_loc
+    return np.flatnonzero((starts<end) & (ends>start))
+
+
+def readWavHeader(path):
+    """
+    returns the sampling rate, the number of channels and the number of samples of a wav file,
+    with the type and the position of the samples
+    """
+    with open(path, "rb") as f:
+        header = f.read(12)
+        if header[:4] not in (b"RIFF", b"RF64", b"BW64") or header[8:] != b"WAVE":
+            raise ValueError("not a wav file: {}".format(path))
+
+        fmt = None
+        while True:
+            chunk = f.read(8)
+            if len(chunk)<8:
+                raise ValueError("no audio data in {}".format(path))
+            name, size = struct.unpack("<4sI", chunk)
+
+            if name == b"data":
+                break
+            elif name == b"fmt ":
+                fmt = f.read(size + size%2)
+            else:
+                f.seek(size + size%2, os.SEEK_CUR)
+
+        offset = f.tell()
+
+    if fmt is None:
+        raise ValueError("no format in {}".format(path))
+
+    formatTag, nChannel, fs, _, blockSize, _ = struct.unpack("<HHIIHH", fmt[:16])
+    if formatTag == 0xFFFE:
+        # the extensible format, the actual one is at the beginning of the subformat
+        formatTag = struct.unpack("<H", fmt[24:26])[0]
+
+    sampleType = (formatTag, blockSize//nChannel)
+    if sampleType not in WAV_TYPES:
+        raise ValueError("unsupported format in {}: tag {}, {} bytes per sample".format(path, *sampleType))
+
+    # the size is not known when the file has been written by a pipe, or is larger than 4GB
+    size = min(size, os.path.getsize(path)-offset)
+
+    return {"fs": fs,
+            "nChannel": nChannel,
+            "nSamples": size//blockSize,
+            "sampleType": sampleType,
+            "offset": offset}
+
+
+# (format tag, bytes per sample) -> type of the samples, value of the full scale
+WAV_TYPES = {(1, 1): ("u1", 127),
+             (1, 2): ("<i2", 2**15-1),
+             (1, 3): ("u1", 2**23-1),   # read byte by byte
+             (1, 4): ("<i4", 2**31-1),
+             (3, 4): ("<f4", 1),
+             (3, 8): ("<f8", 1)}
+
+
+def readWavSamples(path, begin = 0, end = None, normalize = True):
+    """
+    read the samples from begin to end of a wav file, which are limited to those that exist
+    returns the samples with shape [nSample, nChannel], and the sampling rate
+    """
+    header = readWavHeader(path)
+    nChannel = header["nChannel"]
+    sampleType = header["sampleType"]
+    dtype, fullScale = WAV_TYPES[sampleType]
+    blockSize = nChannel*sampleType[1]
+
+    end = header["nSamples"] if end is None else min(end, header["nSamples"])
+    begin = min(max(begin, 0), end) if end>0 else 0
+    n = max(end-begin, 0)
+
+    with open(path, "rb") as f:
+        f.seek(header["offset"]+ begin*blockSize)
+        data = np.frombuffer(f.read(n*blockSize), dtype = dtype)
+
+    if sampleType == (1, 3):
+        # 24 bits: put the bytes at the top of 32 bits, then shift them to extend the sign
+        padded = np.zeros((len(data)//3, 4), dtype = np.uint8)
+        padded[:, 1:] = data.reshape(-1, 3)
+        data = padded.view("<i4")[:, 0] >> 8
+    elif sampleType == (1, 1):
+        # 8 bits are unsigned
+        data = data.astype(np.int16)-128
+
+    data = data.reshape(-1, nChannel)
+
+    # normalize the audio to [-1,1] accoriding to the type
+    if normalize:
+        data = np.divide(data, fullScale, dtype=np.float32, casting = "unsafe")
+
+    return data, header["fs"]
 
 
 def createDataset(datasetPath, extendPedal = True):
@@ -276,10 +357,10 @@ def createDataset(datasetPath, extendPedal = True):
         # wavPath = stem.joinpath("wav")
         wavPath = path.with_suffix(".wav")
 
-        with wave.open(str(wavPath)) as f:
-            fs = f.getframerate()
-            nSamples = f.getnframes()
-            nChannel = f.getnchannels()
+        header = readWavHeader(wavPath)
+        fs = header["fs"]
+        nSamples = header["nSamples"]
+        nChannel = header["nChannel"]
 
         
 
@@ -326,10 +407,10 @@ def createDatasetMaestro(datasetPath, datasetMetaJsonPath, extendSustainPedal=Tr
             events = parseEventAll(inst.notes, inst.control_changes, extendSustainPedal=extendSustainPedal)
 
 
-            with wave.open(audioPath) as f:
-                fs = f.getframerate()
-                nSamples = f.getnframes()
-                nChannel = f.getnchannels()
+            header = readWavHeader(audioPath)
+            fs = header["fs"]
+            nSamples = header["nSamples"]
+            nChannel = header["nChannel"]
 
 
             e["notes"] = events
@@ -362,10 +443,10 @@ def createDatasetMaestroCSV(datasetPath, datasetMetaCSVPath, extendSustainPedal=
             events = parseEventAll(inst.notes, inst.control_changes, extendSustainPedal=extendSustainPedal)
 
 
-            with wave.open(audioPath) as f:
-                fs = f.getframerate()
-                nSamples = f.getnframes()
-                nChannel = f.getnchannels()
+            header = readWavHeader(audioPath)
+            fs = header["fs"]
+            nSamples = header["nSamples"]
+            nChannel = header["nChannel"]
 
 
             e["notes"] = events
@@ -378,10 +459,9 @@ def createDatasetMaestroCSV(datasetPath, datasetMetaCSVPath, extendSustainPedal=
 
 
 def readAudioSlice(audioPath, begin, end, normalize=True):
-    from scipy.io import wavfile
-    import scipy.io
-    fs, data = wavfile.read(audioPath, mmap = True)
-        
+    header = readWavHeader(audioPath)
+    fs = header["fs"]
+
     b = math.floor((begin)*fs)
     e = math.floor(end*fs)
     dur = e - b 
@@ -391,12 +471,9 @@ def readAudioSlice(audioPath, begin, end, normalize=True):
 
     # handle the case where b is negative
     
-    l = data.shape[0]
+    l = header["nSamples"]
 
-    if len(data.shape) == 1:
-        data = data[:, np.newaxis]
-
-    result = (data[max(b,0): min(e,l), :])
+    result, _ = readWavSamples(audioPath, max(b,0), min(e,l), normalize)
 
     # print("-----------")
     # print(dur, l, b, e)
@@ -412,11 +489,6 @@ def readAudioSlice(audioPath, begin, end, normalize=True):
 
     # print(e-b)
     # print(result.shape)
-
-    # normalize the audio to [-1,1] accoriding to the type
-    if normalize:
-        tMax = (np.iinfo(result.dtype)).max
-        result = np.divide(result, tMax, dtype=np.float32)
 
     if lPad >0 or rPad>0:
         result = np.pad(result,  ((lPad, rPad),(0,0)), 'constant')
@@ -498,18 +570,24 @@ class DatasetMaestro:
 
         audioPath = e["audio_filename"]
         audioPath = os.path.join(self.datasetPath, audioPath)
-        from scipy.io import wavfile
-        fs, result= wavfile.read(audioPath, mmap = False)
-
-        if normalize:
-            tMax = (np.iinfo(result.dtype)).max
-            result = np.divide(result, tMax, dtype=np.float32)
-
+        result, fs = readWavSamples(audioPath, normalize = normalize)
 
         #  readAudio
 
         return audioName, notes, result, fs
 
+
+    def checkSamplingRate(self, fs):
+        """ all files must have the sampling rate of the model, because they are not converted during the training """
+        wrong = []
+        for idx in range(len(self.data)):
+            curFs = readWavHeader(self.getPath(idx))["fs"]
+            if curFs != fs:
+                wrong.append("{} ({} Hz)".format(self.getPath(idx), curFs))
+
+        if len(wrong)>0:
+            raise ValueError("{} of the {} audio files do not have the sampling rate of the model, {} Hz. They have to be converted first, for example {}".format(
+                len(wrong), len(self.data), fs, wrong[0]))
 
     def getPath(self, idx):
         # for evaluation
@@ -929,8 +1007,8 @@ class DatasetMaestroIterator(torch.utils.data.Dataset):
 def collate_fn(batch):
     return batch
 
-def collate_fn_batching(batch):
-    notesBatch = [sample["notes"] for sample in batch]
+def stackAudioSlices(batch):
+    """ returns the audio of a batch with shape [nBatch, nSample, nChannel] """
     audioSlices = [torch.from_numpy(sample["audioSlice"]) for sample in batch]
 
     nAudioSamplesMin = min( [_.shape[0] for _ in audioSlices])
@@ -938,12 +1016,18 @@ def collate_fn_batching(batch):
 
     assert nAudioSamplesMax-nAudioSamplesMin < 2
     
-    audioSlices = [_[:nAudioSamplesMin] for _ in audioSlices]
+    # when mono and stereo files are mixed, the only channel is repeated
+    nChannel = max([_.shape[1] for _ in audioSlices])
+    assert all([_.shape[1] in (1, nChannel) for _ in audioSlices])
 
-    audioSlices = torch.stack(
-            audioSlices, dim = 0)
+    audioSlices = [_[:nAudioSamplesMin].expand(-1, nChannel) for _ in audioSlices]
 
-    return {"notes": notesBatch, "audioSlices":audioSlices} 
+    return torch.stack(audioSlices, dim = 0)
+
+def collate_fn_batching(batch):
+    notesBatch = [sample["notes"] for sample in batch]
+
+    return {"notes": notesBatch, "audioSlices": stackAudioSlices(batch)}
     
 
 
