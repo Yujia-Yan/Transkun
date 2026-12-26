@@ -1,5 +1,6 @@
 import math
 import time
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -112,6 +113,35 @@ class SelfAttnWrapper(nn.Module):
         return result
 
 
+class AttentionMemory:
+    """
+    Keeps the keys and the values of an attention layer, so that only a part of the sequence is computed again.
+    """
+    def __init__(self, size):
+        """ size -- the length of the whole sequence """
+        self.size = size
+        self.k = None
+        self.v = None
+
+    def update(self, positions, k, v):
+        """
+        positions -- where the new keys and values are in the sequence
+        k, v -- with shape [..., len(positions), D]
+        returns the keys and the values of the whole sequence
+        """
+        if self.k is None:
+            self.k, self.v = [_.new_zeros(*_.shape[:-2], self.size, _.shape[-1]) for _ in (k, v)]
+
+        self.k.index_copy_(-2, positions, k)
+        self.v.index_copy_(-2, positions, v)
+        return self.k, self.v
+
+    def copy(self):
+        result = AttentionMemory(self.size)
+        result.k, result.v = self.k.clone(), self.v.clone()
+        return result
+
+
 """
 The customized MHA layer using the approximated attention
 adapted from the pytorch implementation
@@ -159,7 +189,10 @@ class MultiHeadAttentionKernel(nn.Module):
         nn.init.xavier_uniform_(self.q_proj_weight)
         nn.init.xavier_uniform_(self.v_proj_weight)
 
-    def forward(self, query, key = None, value = None):
+    def forward(self, query, key = None, value = None, remember = None):
+        """
+        remember -- a function that receives the keys and the values, and returns the ones to use
+        """
         if key == None:
             key = query
 
@@ -178,10 +211,17 @@ class MultiHeadAttentionKernel(nn.Module):
         v = v.unflatten(-1, (self.num_heads, self.head_dim))
         v = v.transpose(-2,-3)
 
+        if remember is not None:
+            k, v = remember(k, v)
+
         if self.kernel is not None:
             raise NotImplementedError
         else:
-            fetched = F.scaled_dot_product_attention(q,k,v)
+            if q.device.type == "cpu" and q.shape[:-2] == k.shape[:-2]:
+                # the fast implementation for the CPU only accepts a single batch dimension
+                fetched = F.scaled_dot_product_attention(*[_.flatten(0,-4) for _ in (q,k,v)]).reshape(q.shape)
+            else:
+                fetched = F.scaled_dot_product_attention(q,k,v)
 
         fetched = fetched.transpose(-2,-3).flatten(-2,-1)
 
@@ -303,8 +343,9 @@ class BasicBlock(nn.Module):
 
 
 
-    def forward(self, x, mem = None, crossAttn = False):
+    def forward(self, x, mem = None, crossAttn = False, rememberT = None):
         # x: [N, T, F, D]
+        # rememberT: given to the attention along the time
         nT = x.shape[-3]
         nF = x.shape[-2]
 
@@ -333,7 +374,7 @@ class BasicBlock(nn.Module):
             # if crossAttn:
                 # h = self.mhaBlockT(h, mem[..., 0:1, :, :])
             # else:
-            h = self.mhaBlockT(h, mem)
+            h = self.mhaBlockT(h, mem, None, rememberT)
             h = self.fnnBlockT(h)
 
         if "All0" in self.enabled or "0All" in self.enabled:
@@ -400,14 +441,19 @@ class ScaledInnerProductIntervalScorer(nn.Module):
 
         self.lengthScaling = lengthScaling
 
-    def forward(self, ctx):
-
-
+    def project(self, ctx):
+        """ the vectors from which all scores are computed """
         q, k, diag = (self.map(ctx)).split([self.size*self.expansionFactor,
             self.size*self.expansionFactor, 1], dim = -1)
 
         # print(q.std(), k.std(), b.std())
         q = q/math.sqrt(q.shape[-1])
+
+        return q, k, diag
+
+    def forward(self, ctx):
+
+        q, k, diag = self.project(ctx)
 
         # part1 innerproduct
         S = torch.einsum("iped, ipbd-> ipeb", q, k)
@@ -567,9 +613,22 @@ class Backbone(nn.Module):
 
 
 
-    def forward(self, x, outputIndices):
-        if self.useGradientCheckpoint or self.training:
-            checkpoint = torch.utils.checkpoint.checkpoint
+    def forward(self, x, outputIndices, posEmbedCache = None):
+        """
+        posEmbedCache -- a dictionary that keeps the position embeddings for the next calls. It must only be
+                         shared by calls with the same weights and the same outputIndices.
+        """
+        def posEmbedding(builder, *coords):
+            if posEmbedCache is None:
+                return builder(*coords)
+            key = (builder, *[len(_) for _ in coords])
+            if key not in posEmbedCache:
+                posEmbedCache[key] = builder(*coords)
+            return posEmbedCache[key]
+
+        # it only saves memory for the backward pass, so it is useless without gradients
+        if (self.useGradientCheckpoint or self.training) and torch.is_grad_enabled():
+            checkpoint = partial(torch.utils.checkpoint.checkpoint, use_reentrant = False)
         else:
             checkpoint = checkpointByPass
         # x: [N, T, F, D]
@@ -586,7 +645,7 @@ class Backbone(nn.Module):
 
         coord_F = torch.arange(x.shape[-1], device = x.device).float()
 
-        posEmbedInputConv = self.posEmbedBuilder(coord_F)
+        posEmbedInputConv = posEmbedding(self.posEmbedBuilder, coord_F)
         posEmbedInputConv = posEmbedInputConv.transpose(-1,-2).unsqueeze(-2)
 
 
@@ -600,19 +659,47 @@ class Backbone(nn.Module):
         # change to [N, T, F, D] shape
         h = h.permute(0, 2, 3, 1)
 
+        hTarget = self.encode(h, outputIndices, posEmbedding, checkpoint)
+
+        return hTarget[..., :nT, :]
+
+
+    def encode(self, h, outputIndices, posEmbedding, runLayer, slots = None):
+        """
+        The transformer and the upsampling along the time.
+
+        h -- the downsampled input, with shape [N, T, F, D]
+        posEmbedding -- a function that calls a builder of position embeddings with coordinates
+        runLayer -- a function that calls an encoder layer with its input
+        slots -- the positions of h along the time, when h is only a part of the sequence. The layers have to be
+                 called with rememberT for the other ones. The aggregation track, at position 0, comes first
+
+        returns the output with shape [N, P, 8*T, D]
+        """
+        hAll = self.beforeLayers(h, outputIndices, posEmbedding, slots)
+
+        for l in self.encoderLayers:
+            hAll = runLayer(l, hAll)
+
+        return self.afterLayers(hAll, len(outputIndices))
+
+
+    def beforeLayers(self, h, outputIndices, posEmbedding, slots = None):
+        """ what the first encoder layer receives, see encode """
+
         # append 1 time and 1 frequency aggregation track
         h = F.pad(h, (0,0,1,0, 1, 0))
 
         ################ transformer encoders
-        coord_F = torch.arange(h.shape[-2], device = x.device).float()
+        coord_F = torch.arange(h.shape[-2], device = h.device).float()
 
-        coord_T = torch.arange(h.shape[-3], device = x.device).float()
+        coord_T = torch.arange(h.shape[-3], device = h.device).float() if slots is None else slots.float()
         outputIndices =  outputIndices.float()
 
 
-        posEmbed = self.posEmbedBuilderAttnTF(coord_T, coord_F)
+        posEmbed = posEmbedding(self.posEmbedBuilderAttnTF, coord_T, coord_F)
 
-        posEmbedTgt = self.posEmbedBuilderAttnTE(coord_T,  outputIndices)
+        posEmbedTgt = posEmbedding(self.posEmbedBuilderAttnTE, coord_T,  outputIndices)
 
         posEmbedTgt = posEmbedTgt.unsqueeze(0).repeat(h.shape[0], 1,1,1)
 
@@ -621,14 +708,12 @@ class Backbone(nn.Module):
 
 
 
-        hAll = torch.cat( [h, hTarget], dim = -2)
+        return torch.cat( [h, hTarget], dim = -2)
 
 
-        for l in self.encoderLayers:
-            hAll = checkpoint(l, hAll)
-
-
-        h, hTarget = hAll.split([h.shape[-2], hTarget.shape[-2]], dim = -2)
+    def afterLayers(self, hAll, nOutput):
+        """ the output for what the last encoder layer returns, see encode """
+        hTarget = hAll[..., -nOutput:, :]
 
         # print(hTarget.std(), hTarget.mean())
 
@@ -648,9 +733,7 @@ class Backbone(nn.Module):
             # it seems that this linear projection is good enough
             hTarget = self.upConv1dSkip(hTarget)
 
-        hTarget = hTarget.unflatten(0, (x.shape[0], len(outputIndices)))
-
-        hTarget = hTarget[..., :nT]
+        hTarget = hTarget.unflatten(0, (hAll.shape[0], nOutput))
 
         hTarget = hTarget.permute(0, 1,3,2)
 

@@ -3,25 +3,49 @@ import setuptools
 with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
 
-# requirements= [i.strip() for i in open("requirements.txt").readlines()]
-
+# what the commands transkun and transkunEval need, keep in sync with requirements.txt
 requirements = [
-"ncls",
-"pretty_midi",
-"scipy",
-"torchaudio",
-"torch",
-"mir_eval",
-"pydub",
-"seaborn",
-"matplotlib",
-"tensorboard",
-"tqdm",
-"torch_optimizer",
-"sox",
+"numpy",
+"torch>=2.0",
+"pretty_midi>=0.2.11",
 "soxr",
-"moduleconf"
+"moduleconf",
+"mir_eval",
+"scipy",
+"tqdm"
 ]
+
+extraRequirements = {
+# transkun.train
+"train": [
+    "tensorboard",
+    "torch_optimizer",
+    "sox",
+    "audiomentations"
+    ],
+# transkun.plotDeviation
+"plot": [
+    "matplotlib",
+    "seaborn"
+    ],
+# the command transkunLive: the microphone and the MIDI output
+"live": [
+    "sounddevice",
+    "python-rtmidi; python_version < '3.13'",
+    "pygame-ce; python_version >= '3.13'"
+    ],
+# transkun.exportOnnx and tools/transcribe_onnx.py
+"onnx": [
+    "onnx",
+    "onnxruntime",
+    "onnxscript"
+    ],
+# tests/ and tools/
+"test": [
+    "pytest",
+    "psutil"
+    ]
+}
 
 
 setuptools.setup(
@@ -39,15 +63,15 @@ setuptools.setup(
     ],
     packages=setuptools.find_packages(),
     package_data={'transkun.pretrained':['*.pt', '*.conf']},
-    python_requires=">=3.6",
+    python_requires=">=3.8",
     entry_points={
         'console_scripts':[
             'transkun = transkun.transcribe:main',
+            'transkunLive = transkun.transcribeLive:main',
             'transkunEval = transkun.computeMetrics:main'
         ]
     },
-    install_requires=[
-        requirements
-    ],
+    install_requires=requirements,
+    extras_require=extraRequirements,
 
 )
