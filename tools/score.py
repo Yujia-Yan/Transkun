@@ -26,13 +26,14 @@ COLUMNS = [("note", "onset"),
            ("pedal64+offset", "pedal+off")]
 
 
-def scoreEvents(events, midiPath):
+def scoreEvents(events, midiPath, begin=-float("inf"), end=float("inf")):
+    """ only the events that start between begin and end are compared """
     from transkun.Data import Note, parseMIDIFile
     from transkun.Evaluation import compareTranscription
 
-    truth = parseMIDIFile(str(midiPath), extendSustainPedal=False)
+    truth = [n for n in parseMIDIFile(str(midiPath), extendSustainPedal=False) if begin <= n.start < end]
     # copied, because the evaluation may modify the notes
-    estimated = [Note(*e) for e in events]
+    estimated = [Note(*e) for e in events if begin <= e[0] < end]
     return compareTranscription(estimated, truth, splitPedal=True, computeDeviations=True)
 
 
