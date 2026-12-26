@@ -52,6 +52,7 @@ Contributed by [leo-grnd](https://github.com/leo-grnd). The model and its weight
 * **Faster and lighter**: on a CPU, a transcription is 1.6 times faster and needs a third less memory.
 * **Better pedals**: a pedal that is held for a long time is no longer lost between two segments of the audio.
 * **Easier to install**: it works with recent versions of Python, needs fewer packages, and reads any audio format.
+* **Live**: [transkunLive](#transcribing-a-live-performance) listens to a microphone, and gives each note about 0.4 s after it is played.
 * **Easier to use in other programs**: [from Python](#transcribing-from-python) with a single function, or [without PyTorch](#using-the-model-without-pytorch) through ONNX.
 
 | Ravel, Jeux d'eau (5 minutes), on a laptop CPU | Before | After |
@@ -174,6 +175,30 @@ writeMidi(notes).write("output.mid")
 ```
 
 `transcribeAudio(samples, samplingRate, model)` does the same for samples that are already in memory, as a numpy array of 32 bit floats with shape `[nSample, nChannel]`.
+
+### Transcribing a live performance
+
+```bash
+pip3 install "transkun[live]"
+transkunLive
+```
+
+It listens to a piano with the microphone of the computer, and writes each note about 0.4 s after it is played, as a line of JSON that any program can read:
+
+```json
+{"type": "noteOn", "time": 0.022, "pitch": 53, "velocity": 64}
+{"type": "noteOff", "time": 0.215, "pitch": 53}
+```
+
+`--midiOut` also sends the notes to a synthesizer or a music software, and `--out` writes a MIDI file at the end. See [docs/LIVE.md](docs/LIVE.md) for the options, an example program, and how to use it from Python.
+
+The start of the notes is nearly as good as in the normal mode, but the velocities and the ends of the notes are less accurate:
+
+| F1 on 10 pieces | Live | Normal |
+|---|---|---|
+| Note onset | 98.8 | 99.3 |
+| Note onset + offset | 68.7 | 71.6 |
+| Note onset + offset + velocity | 61.4 | 68.8 |
 
 ### Using the model without PyTorch
 
@@ -362,6 +387,9 @@ python3 tools/score.py local/current
 
 # speed and memory. With several versions of the code, the first one is the baseline
 python3 tools/benchmark.py input.mp3 --package FOLDER_OF_THE_OLD_CODE .
+
+# live mode: accuracy and delay, compared with the normal mode
+python3 tools/benchmark_live.py local/scored
 ```
 
 ## Citation

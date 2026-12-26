@@ -423,3 +423,29 @@ def test_it_stops_when_nobody_reads_the_notes_anymore(tmp_path):
     assert process.wait(timeout=60) == 0, err
     assert time.time()-begin < 15
     assert "Traceback" not in err and "Exception" not in err
+
+
+def test_example_program(tmp_path):
+    sys.path.insert(0, str(ROOT/"tools"))
+    from show_live import Keyboard
+    keyboard = Keyboard()
+    drawn = []
+    for events in ([dict(type="begin", time=0.0)], [dict(type="noteOn", time=0.1, pitch=21, velocity=50)],
+                   [dict(type="noteOn", time=0.2, pitch=24, velocity=50), dict(type="noteOff", time=0.2, pitch=24)],
+                   [dict(type="pedalOn", time=0.3, pedal="sustain"), dict(type="pedalOn", time=0.3, pedal="soft")],
+                   [dict(type="noteOff", time=0.4, pitch=21), dict(type="pedalOff", time=0.4, pedal="sustain")],
+                   [dict(type="end", time=0.5)]):
+        for event in events:
+            keyboard.receive(event)
+        drawn.append(keyboard.draw())
+    assert drawn == ["", "#", "|  #", "|"+" "*87+" P", "", ""]
+
+    writeSound(tmp_path/"sound.wav")
+    result = subprocess.run([sys.executable, "-W", "ignore", ROOT/"tools"/"show_live.py", "--input", tmp_path/"sound.wav", "--quiet"],
+                            cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.split("\n")
+    # 2.5 s of sound, and the three notes in their columns
+    assert 20 <= len(lines) <= 40
+    for pitch in (60, 64, 67):
+        assert any(line[pitch-21:pitch-20] == "#" for line in lines), pitch
