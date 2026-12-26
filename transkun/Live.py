@@ -44,16 +44,24 @@ class EventTracker:
     - a note that is still held often looks finished, because nothing is heard after it. An end is sent when the
       model is much more certain of it than of a note that is not finished, and at the latest after maxEndDelay
     - the start of a note is reliable very early. The velocity is not, that is why it is sent after startDelay
+    - an overtone can be mistaken for a note, above all at the beginning, when the sound of the piano is not known
+      yet. A note that does not improve the solution much is only sent if it is still there after maxStartDelay
     - what has been sent can not be taken back. A note that is found too late, after maxDelay, is left out
 
     All times are in seconds.
     """
-    def __init__(self, startDelay = 0.1, endDelay = 0.1, endCertainty = 4, maxEndDelay = 0.55, unknownEndDelay = 0.25,
+    def __init__(self, startDelay = 0.1, startCertainty = 1, maxStartDelay = 0.8,
+                 endDelay = 0.1, endCertainty = 4, maxEndDelay = 0.55, unknownEndDelay = 0.25,
                  maxDelay = 1.0, sameStart = 0.07, lostDelay = 0.4):
-        self.startDelay = startDelay
         self.maxDelay = maxDelay
 
-        # an end that is older than endDelay is sent if its certainty is above endCertainty
+        # a start that is older than startDelay is sent if its certainty is above startCertainty. This only
+        # concerns the notes, since the pedals have no overtones
+        self.startDelay = startDelay
+        self.startCertainty = startCertainty
+        self.maxStartDelay = maxStartDelay
+
+        # the same for the ends
         self.endDelay = endDelay
         self.endCertainty = endCertainty
         self.maxEndDelay = maxEndDelay
@@ -77,17 +85,14 @@ class EventTracker:
 
         self.lastUpdate = 0.0
 
-    def update(self, notes, now, certainty = None, final = False):
+    def update(self, notes, now, final = False):
         """
-        notes -- the notes of this reading, with absolute times. hasOffset is False for the ones that are not
-                 finished, and hasOnset is False for the ones that started before what the model can hear
+        notes -- the notes of this reading, see HeardNote. hasOffset is False for the ones that are not finished,
+                 and hasOnset is False for the ones that started before what the model can hear
         now -- the time at which the sound that has been read ends
-        certainty -- for each pitch, how sure it is that its last note is finished
         final -- nothing follows, so there is no reason to wait
         returns the new events, sorted by time
         """
-        startDelay = 0 if final else self.startDelay
-
         tracks = defaultdict(list)
         for n in sorted(notes, key = lambda n: (n.start, n.end)):
             tracks[n.pitch].append(n)
@@ -95,13 +100,12 @@ class EventTracker:
         events = []
         for pitch in sorted(set(tracks) | set(self.held)):
             track = tracks[pitch]
-            finished = [n.hasOffset and (final or self._isCertain(n, now, certainty, n is track[-1])) for n in track]
 
             if pitch in self.held:
-                self._followHeld(track, finished, pitch, now, events)
+                self._followHeld(track, pitch, now, final, events)
 
-            for n, isFinished in zip(track, finished):
-                if not self._isNew(n) or not self.lastUpdate-self.maxDelay <= n.start <= now-startDelay:
+            for n in track:
+                if not self._isNew(n) or n.start < self.lastUpdate-self.maxDelay or not self._isStarted(n, now, final):
                     continue
 
                 if pitch in self.held:
@@ -113,7 +117,7 @@ class EventTracker:
                 self.lastStart[pitch] = start
                 self.lastSeen[pitch] = now
 
-                if isFinished:
+                if self._isFinished(n, now, final):
                     self._release(pitch, n.end, events)
 
         self.lastUpdate = now
@@ -132,29 +136,35 @@ class EventTracker:
         previousEnd = self.lastEnd.get(note.pitch, -float("inf"))
         return note.hasOnset and note.start > previousStart+self.sameStart and note.start > previousEnd-self.sameStart
 
-    def _isCertain(self, note, now, certainty, isLast):
+    def _isStarted(self, note, now, final):
+        """ whether the start of a note can be sent """
+        certain = note.pitch < 0 or note.startCertainty is None or note.startCertainty >= self.startCertainty
+        return final or now-note.start >= (self.startDelay if certain else self.maxStartDelay)
+
+    def _isFinished(self, note, now, final):
         """ whether the end of a note can be sent """
-        if not isLast:
-            # the same pitch has been played again since
-            delay = self.endDelay
-        elif certainty is None:
+        if final or not note.hasOffset:
+            return note.hasOffset
+
+        if note.endCertainty is None:
             delay = self.unknownEndDelay
         else:
-            delay = self.endDelay if certainty[note.pitch] >= self.endCertainty else self.maxEndDelay
+            delay = self.endDelay if note.endCertainty >= self.endCertainty else self.maxEndDelay
         return now-note.end >= delay
 
-    def _followHeld(self, track, finished, pitch, now, events):
+    def _followHeld(self, track, pitch, now, final, events):
         held = self.held[pitch]
         same = None
-        for n, isFinished in zip(track, finished):
+        for n in track:
             # found again, or it started before what the model can hear
             if abs(n.start-held.start) <= self.sameStart or n.start < held.start < n.end-self.sameStart \
                     or (not n.hasOnset and n.end > held.start+self.sameStart):
-                same, release = n, isFinished
+                same = n
 
         if same is not None:
             held.end = same.end
             self.lastSeen[pitch] = now
+            release = self._isFinished(same, now, final)
         else:
             release = now-self.lastSeen[pitch] > self.lostDelay
 
@@ -201,7 +211,7 @@ class LiveTranscriber:
         self.nSample = 0
 
         # the last reading
-        self.reading = [], None
+        self.notes = []
 
     def feed(self, samples):
         """
@@ -224,7 +234,7 @@ class LiveTranscriber:
         if self.nPending > 0:
             events = self._readPending(final = True)
         else:
-            events = self._track(final = True)
+            events = self.tracker.update(self.notes, self.nSample/self.fs, final = True)
         return events + self.tracker.close()
 
     @torch.no_grad()
@@ -236,10 +246,6 @@ class LiveTranscriber:
         events = []
         for i, chunk in enumerate(chunks):
             self.nSample += chunk.shape[1]
-            self.reading = self.reader.read(chunk)
-            events += self._track(final and i == len(chunks)-1)
+            self.notes = self.reader.read(chunk)
+            events += self.tracker.update(self.notes, self.nSample/self.fs, final and i == len(chunks)-1)
         return events
-
-    def _track(self, final):
-        notes, certainty = self.reading
-        return self.tracker.update(notes, self.nSample/self.fs, certainty, final)

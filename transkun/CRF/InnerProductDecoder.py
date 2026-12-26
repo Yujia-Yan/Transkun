@@ -94,6 +94,7 @@ class RunningInnerProductDecoder:
     def __init__(self, nTrack, maxT, size):
         self.q = torch.zeros(nTrack, maxT, size)
         self.k = torch.zeros(nTrack, maxT, size)
+        self.diag = torch.zeros(nTrack, maxT)
         self.T = 0
 
         # the best score of the frames from the first one to each frame
@@ -116,6 +117,7 @@ class RunningInnerProductDecoder:
         self.T = T = begin+n
         self.q[:, begin:T] = q
         self.k[:, begin:T] = k
+        self.diag[:, begin:T] = diag
 
         diag = diag.float().cpu().numpy()
         single = np.maximum(diag, 0)
@@ -171,6 +173,19 @@ class RunningInnerProductDecoder:
 
         return result
 
+    def scoresOf(self, path):
+        """
+        path -- what decode() returns
+        returns for each track the score of each interval: how much it improves the solution
+        """
+        tracks, begin, end = self._flatten(path)
+        score = (self.q[tracks, end]*self.k[tracks, begin]).sum(-1)*(end-begin)
+        # the intervals of a single frame have their own score
+        score = torch.where(end>begin, score, self.diag[tracks, begin])
+
+        score = iter(score.tolist())
+        return [[next(score) for _ in intervals] for intervals in path]
+
     def certaintyOfEnds(self, path, nLast = 4):
         """
         How sure it is that the last interval of each track is finished.
@@ -180,19 +195,21 @@ class RunningInnerProductDecoder:
         returns for each track the difference between the score of the best solution, and the one of the best
                 solution where this interval is not finished. None if the track has no interval
         """
-        result = []
-        for idx, intervals in enumerate(path):
-            if len(intervals) == 0:
-                result.append(None)
-                continue
+        tracks, begin, _ = self._flatten([intervals[-1:] for intervals in path])
+        ends = torch.arange(max(0, self.T-nLast), self.T)
 
-            begin = intervals[-1][0]
-            ends = torch.arange(max(begin+1, self.T-nLast), self.T)
-            if len(ends) == 0:
-                result.append(0.0)
-                continue
+        # [interval, end]
+        lasting = (self.q[tracks][:, ends]@self.k[tracks, begin].unsqueeze(-1)).squeeze(-1)
+        lasting = lasting*(ends-begin.unsqueeze(1))
+        lasting = lasting.masked_fill(ends <= begin.unsqueeze(1), -float("inf")).max(dim = 1).values
 
-            lasting = float(self.best[idx, begin]) + float(((self.q[idx, ends]@self.k[idx, begin])*(ends-begin)).max())
-            result.append(float(self.best[idx, self.T-1])-lasting)
+        best = torch.from_numpy(self.best)
+        certainty = best[tracks, self.T-1]-best[tracks, begin]-lasting
+        # an interval that begins with the last frame can not be longer
+        certainty = iter(certainty.masked_fill(lasting.isinf(), 0).tolist())
+        return [next(certainty) if len(intervals)>0 else None for intervals in path]
 
-        return result
+    def _flatten(self, path):
+        """ the track, the beginning and the end of all the intervals """
+        flat = [(idx, begin, end) for idx, intervals in enumerate(path) for begin, end in intervals]
+        return torch.tensor(flat, dtype = torch.long).reshape(-1, 3).unbind(-1)

@@ -3,8 +3,8 @@ Read the last seconds of music each time there is new sound, for the live mode.
 
 Both readers have the same function:
     read(samples) -- samples with shape [nChannel, nSample], that follow the previous ones
-                     returns the notes that are heard, with times in seconds since the beginning, and for each
-                     pitch how sure it is that its last note is finished, or None when it is not known
+                     returns the notes that are heard, as a list of HeardNote with times in seconds since the
+                     beginning
 """
 import math
 from functools import partial
@@ -15,8 +15,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .CRF import RunningInnerProductDecoder
+from .Data import Note
 from .LayersTransformer import AttentionMemory
 from .Util import makeFrame
+
+
+class HeardNote(Note):
+    """
+    A note, and how certain it is, as a difference of score. None when it is not known.
+
+    startCertainty -- how much better the solution is with this note than without it
+    endCertainty -- how much better the solution is than the one where this note is not finished
+    """
+    def __init__(self, start, end, pitch, velocity, hasOnset = True, hasOffset = True,
+                 startCertainty = None, endCertainty = None):
+        super().__init__(start, end, pitch, velocity, hasOnset, hasOffset)
+        self.startCertainty = startCertainty
+        self.endCertainty = endCertainty
 
 
 class WindowReader:
@@ -39,7 +54,8 @@ class WindowReader:
         frames = makeFrame(self.window.to(self.model.getDevice()), self.model.hopSize, self.model.windowSize)
         notes = self.model.transcribeFrames(frames.unsqueeze(0),
                                             lastFrameIdx = round(self.windowSize/self.model.hopSize))[0][0]
-        return moveNotes(notes, (self.nSample-self.windowSize)/self.model.fs), None
+        time = (self.nSample-self.windowSize)/self.model.fs
+        return [HeardNote(n.start+time, n.end+time, n.pitch, n.velocity, n.hasOnset, n.hasOffset) for n in notes]
 
 
 class IncrementalReader:
@@ -117,15 +133,27 @@ class IncrementalReader:
         self._prepareNextWindow(samples.shape[1])
 
         path = window.decoder.decode(since = max(0, last-self.history))
-        certainty = dict(zip(self.model.targetMIDIPitch, window.decoder.certaintyOfEnds(path)))
         notes = self.model.describeIntervals(window.ctx[:, :last+1].unsqueeze(0), path, lastFrameIdx = last)[0][0]
+        return self._addCertainty(notes, path, window)
 
-        if window.begin > 0:
-            # the music has begun before the window, so nothing really starts with it
-            for n in notes:
-                n.hasOnset = n.hasOnset and n.start > 2*self.hop/self.model.fs
+    def _addCertainty(self, notes, path, window):
+        """ notes -- what describeIntervals returns for path, with times that are relative to the window """
+        tracks = {pitch: [] for pitch in self.model.targetMIDIPitch}
+        for n in notes:
+            # sorted by time, as the intervals
+            tracks[n.pitch].append(n)
 
-        return moveNotes(notes, window.begin/self.model.fs), certainty
+        time = window.begin/self.model.fs
+        result = []
+        for track, scores, endCertainty in zip(tracks.values(), window.decoder.scoresOf(path),
+                                               window.decoder.certaintyOfEnds(path)):
+            for n, score in zip(track, scores):
+                # when the music has begun before the window, nothing really starts with it
+                hasOnset = n.hasOnset and (window.begin == 0 or n.start > 2*self.hop/self.model.fs)
+                # there is no doubt when the same pitch has been played again since
+                end = endCertainty if n is track[-1] else math.inf
+                result.append(HeardNote(n.start+time, n.end+time, n.pitch, n.velocity, hasOnset, n.hasOffset, score, end))
+        return result
 
     def _lastFrame(self, window):
         return (self.nSample-window.begin)//self.hop
@@ -281,13 +309,6 @@ class IncrementalReader:
         for _ in self._encode(features, 0, memories):
             pass
         return memories, self.normStats
-
-
-def moveNotes(notes, time):
-    for n in notes:
-        n.start += time
-        n.end += time
-    return notes
 
 
 def normalizedWith(stats, layers, h):

@@ -91,14 +91,36 @@ def test_blocks_give_the_same_notes_as_everything_at_once(model, step):
     # here all the slots are computed again each time
     blocks = freeze(IncrementalReader(model, nSlot=88))
     for part in sound.split(round(step*FS), dim=-1):
-        notes, certainty = blocks.read(part)
-    expected, expectedCertainty = freeze(IncrementalReader(model)).read(sound)
-    expected = describe(expected)
+        notes = blocks.read(part)
+    once = freeze(IncrementalReader(model)).read(sound)
+    expected = describe(once)
     assert len(expected) > 20
     assert describe(notes) == expected
-    assert certainty.keys() == set(model.targetMIDIPitch)
-    for pitch, value in expectedCertainty.items():
-        assert certainty[pitch] == (None if value is None else pytest.approx(value, abs=0.05))
+    for a, b in zip(notes, once):
+        assert (a.startCertainty, a.endCertainty) == pytest.approx((b.startCertainty, b.endCertainty), abs=0.05)
+
+
+def test_certainty_of_each_note(model):
+    reader = freeze(IncrementalReader(model, historyInSecond=30))
+    notes = reader.read(noise(9))
+    decoder = reader.window.decoder
+    paths = dict(zip(model.targetMIDIPitch, decoder.decode()))
+    for pitch, path in paths.items():
+        track = [n for n in notes if n.pitch == pitch]
+        # the same intervals, up to the half frame of the refined times
+        assert [(n.start, n.end) for n in track] == [pytest.approx((b*HOP/FS, e*HOP/FS), abs=HOP/FS) for b, e in path]
+        for n, (begin, end) in zip(track, path):
+            if end > begin:
+                index = model.targetMIDIPitch.index(pitch)
+                score = float(decoder.q[index, end]@decoder.k[index, begin])*(end-begin)
+                assert n.startCertainty == pytest.approx(score, abs=1e-3)
+        assert [n.endCertainty for n in track[:-1]] == [math.inf]*len(track[:-1])
+        assert all(math.isfinite(n.endCertainty) for n in track[-1:])
+
+
+def test_certainty_is_not_known_with_the_whole_window(model):
+    notes = WindowReader(model).read(noise(2))
+    assert notes and all(n.startCertainty is None and n.endCertainty is None for n in notes)
 
 
 @pytest.mark.parametrize("step, nContextSlot", [(0.2, 44), (0.2, 22), (1.9, 44)])
@@ -108,7 +130,7 @@ def test_next_window_continues_the_music(model, step, nContextSlot):
     reader = freeze(IncrementalReader(model, nSlot=88, nContextSlot=nContextSlot, nPreparedAgain=88))
     begins = []
     for part in sound.split(round(step*FS), dim=-1):
-        notes, _ = reader.read(part)
+        notes = reader.read(part)
         begins.append(reader.window.begin)
         assert reader.nSample-begins[-1] <= 691*HOP
         # nothing is kept for ever
@@ -120,7 +142,7 @@ def test_next_window_continues_the_music(model, step, nContextSlot):
     # the same as if the music began there. The notes of an untrained model depend on the smallest differences,
     # so it is the output of the network that is compared
     alone = freeze(IncrementalReader(model, nContextSlot=nContextSlot))
-    shifted, _ = alone.read(sound[:, begins[-1]:])
+    shifted = alone.read(sound[:, begins[-1]:])
     assert alone.window.decoder.T == reader.window.decoder.T
     assert alone.window.ctx.abs().max() > 0.05
     assert torch.allclose(alone.window.ctx, reader.window.ctx, atol=1e-5)
@@ -170,7 +192,7 @@ def test_window_can_not_be_prepared_when_updates_are_rare(model):
     sound = noise(27)
     reader = freeze(IncrementalReader(model))
     for part in sound.split(9*FS, dim=-1):
-        notes, _ = reader.read(part)
+        notes = reader.read(part)
         assert reader._lastFrame(reader.window) < 691
     assert max(n.end for n in notes) == pytest.approx(27, abs=0.05)
 
@@ -181,7 +203,7 @@ def test_every_frame_at_the_end_of_a_window(model):
     reader.read(sound[:, :670*HOP])
     lasts = []
     for i in range(670, 710):
-        notes, _ = reader.read(sound[:, i*HOP:(i+1)*HOP])
+        notes = reader.read(sound[:, i*HOP:(i+1)*HOP])
         lasts.append(reader._lastFrame(reader.window))
         assert reader.window.decoder.T == lasts[-1]+1
         assert max(n.end for n in notes) <= (i+1)*HOP/FS+0.02
@@ -210,11 +232,11 @@ def test_updates_of_any_duration(model, seed):
 def test_nothing_starts_with_a_window_that_is_not_the_first_one(model):
     sound = noise(14)
     first = freeze(IncrementalReader(model, historyInSecond=30))
-    assert any(n.hasOnset and n.start < 0.04 for n in first.read(sound[:, :5*FS])[0])
+    assert any(n.hasOnset and n.start < 0.04 for n in first.read(sound[:, :5*FS]))
 
     later = freeze(IncrementalReader(model, historyInSecond=30))
     later.window.begin = later.soundBegin = later.nSample = 100*HOP
-    notes, _ = later.read(sound[:, :5*FS])
+    notes = later.read(sound[:, :5*FS])
     begin = 100*HOP/FS
     assert any(n.start-begin < 0.04 for n in notes)
     assert not any(n.hasOnset for n in notes if n.start-begin <= 2*HOP/FS)
@@ -237,7 +259,7 @@ def test_level_is_steady(model):
 def test_silence_is_accepted(model):
     for reader in (IncrementalReader(model), WindowReader(model)):
         for part in torch.zeros(1, 2*FS).split(FS//2, dim=-1):
-            assert all(math.isfinite(n.start) for n in reader.read(part)[0])
+            assert all(math.isfinite(n.start) for n in reader.read(part))
 
 
 def test_readers_agree_on_the_time(model):
@@ -245,7 +267,7 @@ def test_readers_agree_on_the_time(model):
     sound = noise(3)
     for reader in (IncrementalReader(model), WindowReader(model)):
         for part in sound.split(FS, dim=-1):
-            notes, _ = reader.read(part)
+            notes = reader.read(part)
         assert reader.nSample == 3*FS
         assert notes and max(n.end for n in notes) == pytest.approx(3, abs=0.05)
 

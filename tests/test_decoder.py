@@ -211,6 +211,19 @@ def test_running_decoder_without_any_event():
     assert decoder.decode() == [[], [], []]
 
 
+def test_scores_of_the_intervals():
+    vectors = randomVectors(80, 12, seed=9)
+    decoder = runInSteps(vectors, [30, 80], nChanged=5)
+    paths = decoder.decode()
+    table = scoreTable(*vectors)
+    assert any(begin == end for path in paths for begin, end in path)
+    for idx, (path, scores) in enumerate(zip(paths, decoder.scoresOf(paths))):
+        assert scores == pytest.approx([table[end, begin, idx].item() for begin, end in path], abs=1e-3)
+        # otherwise they would not be a part of the best solution
+        assert all(score > -1e-3 for score in scores)
+    assert decoder.scoresOf([[]]*12) == [[]]*12
+
+
 def test_certainty_of_the_ends():
     q, k, diag = randomVectors(60, 30, seed=6)
     # nothing ends in the last frames of the first tracks

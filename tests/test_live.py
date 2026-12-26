@@ -7,25 +7,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from transkun.Data import Note
 from transkun.Live import EventTracker, LiveTranscriber
+from transkun.LiveReader import HeardNote
 
 FS = 44100
 PEDAL = -64
 
 
-def note(start, end, pitch=60, hasOnset=True, hasOffset=True, velocity=70):
-    return Note(start, end, pitch, velocity, hasOnset, hasOffset)
+def note(start, end, pitch=60, hasOnset=True, hasOffset=True, velocity=70, sureStart=None, sureEnd=None):
+    return HeardNote(start, end, pitch, velocity, hasOnset, hasOffset, sureStart, sureEnd)
 
 
 def follow(readings, startDelay=0.05, **options):
     """
-    readings: [(now, notes)], or [(now, notes, how sure the end of each pitch is)]
+    readings: [(now, notes)]
     returns [(type, time, pitch, when it is sent)]
     """
     tracker = EventTracker(startDelay, **options)
-    return [(e.type, round(e.time, 3), e.pitch, now)
-            for now, notes, *certainty in readings for e in tracker.update(notes, now, *certainty)]
+    return [(e.type, round(e.time, 3), e.pitch, now) for now, notes in readings for e in tracker.update(notes, now)]
 
 
 def test_note_is_sent_once_and_released_when_it_ends():
@@ -49,32 +48,48 @@ def test_false_end_that_moves_with_the_present_is_not_sent():
 
 
 def test_end_is_sent_as_soon_as_it_is_certain():
-    start = (1.2, [note(1.0, 1.2, hasOffset=False)], {60: 0.0})
-    unsure = [(now, [note(1.0, 1.5)], {60: 2.0}) for now in (1.62, 1.8, 2.0, 2.2)]
-    sure = [(now, notes, {60: 9.0}) for now, notes, _ in unsure]
-    assert follow([start]+sure)[1:] == [("noteOff", 1.5, 60, 1.62)]
-    assert follow([start]+unsure)[1:] == [("noteOff", 1.5, 60, 2.2)]
+    start = (1.2, [note(1.0, 1.2, hasOffset=False, sureEnd=0)])
+
+    def finished(sureEnds):
+        return follow([start]+[(now, [note(1.0, 1.5, sureEnd=sure)]) for now, sure in zip((1.62, 1.8, 2.0, 2.2), sureEnds)])[1:]
+
+    assert finished([9, 9, 9, 9]) == [("noteOff", 1.5, 60, 1.62)]
+    assert finished([2, 2, 2, 2]) == [("noteOff", 1.5, 60, 2.2)]
     # it becomes certain
-    assert follow([start]+unsure[:2]+sure[2:])[1:] == [("noteOff", 1.5, 60, 2.0)]
+    assert finished([2, 2, 9, 9]) == [("noteOff", 1.5, 60, 2.0)]
     # not known
-    assert follow([start]+[(now, notes) for now, notes, _ in unsure])[1:] == [("noteOff", 1.5, 60, 1.8)]
+    assert finished([None]*4) == [("noteOff", 1.5, 60, 1.8)]
 
 
 def test_certain_end_is_not_sent_immediately():
-    readings = [(1.2, [note(1.0, 1.2, hasOffset=False)], {60: 0.0}), (1.55, [note(1.0, 1.5)], {60: 9.0}),
-                (1.7, [note(1.0, 1.52)], {60: 9.0})]
+    readings = [(1.2, [note(1.0, 1.2, hasOffset=False, sureEnd=0)]), (1.55, [note(1.0, 1.5, sureEnd=9)]),
+                (1.7, [note(1.0, 1.52, sureEnd=9)])]
     assert follow(readings)[1:] == [("noteOff", 1.52, 60, 1.7)]
 
 
-def test_certainty_is_the_one_of_the_last_note():
-    # the first note ends with certainty, because the pitch has been played again
-    readings = [(1.6, [note(1.0, 1.2), note(1.3, 1.45)], {60: 1.0})]
-    assert follow(readings) == [("noteOn", 1.0, 60, 1.6), ("noteOff", 1.2, 60, 1.6), ("noteOn", 1.3, 60, 1.6)]
-
-
 def test_note_that_is_not_finished_is_never_released_by_the_certainty():
-    readings = [(now, [note(1.0, now, hasOffset=False)], {60: 9.0}) for now in (1.2, 2.0, 5.0)]
+    readings = [(now, [note(1.0, now, hasOffset=False, sureEnd=9)]) for now in (1.2, 2.0, 5.0)]
     assert [e[0] for e in follow(readings)] == ["noteOn"]
+
+
+def test_doubtful_start_waits():
+    def started(sureStarts, pitch=60):
+        return follow([(now, [note(1.0, now, pitch, hasOffset=False, sureStart=sure)] if sure is not None else [])
+                       for now, sure in zip((1.2, 1.4, 1.6, 1.9, 2.0), sureStarts)])
+
+    assert started([3, 3, 3, 3, 3]) == [("noteOn", 1.0, 60, 1.2)]
+    # it becomes certain, or it is still there after some time
+    assert started([0.5, 0.5, 2, 2, 2]) == [("noteOn", 1.0, 60, 1.6)]
+    assert started([0.5, 0.5, 0.5, 0.5, 0.5]) == [("noteOn", 1.0, 60, 1.9)]
+    # an overtone that is not heard as a note anymore
+    assert started([0.5, 0.5, None, None, None]) == []
+    # a pedal does not wait
+    assert started([0.5]*5, PEDAL) == [("pedalOn", 1.0, PEDAL, 1.2)]
+
+
+def test_doubtful_start_is_sent_at_the_end():
+    events = EventTracker().update([note(1.0, 1.2, sureStart=0.1, sureEnd=0.1)], 1.2, final=True)
+    assert [e.type for e in events] == ["noteOn", "noteOff"]
 
 
 def test_start_that_is_too_recent_waits_for_the_next_reading():
@@ -169,9 +184,10 @@ def test_events_are_consistent_with_random_readings(nReading):
             t = max(0, now-2*rand())
             while t < now and rand() < 0.8:
                 end = min(now, t+0.5*rand())
-                notes.append(note(t, end, pitch, rand() < 0.8, end < now))
+                sure = [None if rand() < 0.2 else 8*rand() for _ in range(2)]
+                notes.append(note(t, end, pitch, rand() < 0.8, end < now, 70, *sure))
                 t = end+0.1*rand()
-        events += tracker.update(notes, now, None if rand() < 0.3 else {p: 12*rand() for p in (PEDAL, 60, 61)})
+        events += tracker.update(notes, now)
     events += tracker.close()
 
     for e in events:

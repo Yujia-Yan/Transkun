@@ -10,6 +10,9 @@ The transcriber only gets the sound up to the present moment. Without --realtime
 0.2 s of music, and the benchmark tells how much sound was needed after an event before it was sent. With
 --realtime, an update begins when the previous one ends, as in real use, and the delays contain the computing
 time. Each audio file needs a MIDI file with the same name to be scored.
+
+--condition makes the recordings sound as if they were made in less good conditions, for example with
+--condition phone+fan. They are described in conditions.py. --detune does the same for a piano that is out of tune.
 """
 import argparse
 import sys
@@ -20,6 +23,7 @@ from pathlib import Path
 import numpy as np
 
 import common
+import conditions
 from score import COLUMNS, f1, scoreEvents
 
 # the notes at the borders of an excerpt are cut, they are not counted (seconds)
@@ -69,6 +73,21 @@ def pairEvents(events):
     return sorted(notes)
 
 
+def degrade(audio, fs, condition=None, cents=0):
+    """
+    cents -- how much the pitch is raised. The music is then faster by a small amount
+    returns the audio, and how much faster it is
+    """
+    speed = 2**(cents/1200)
+    if cents:
+        import soxr
+        import torch
+        audio = torch.from_numpy(soxr.resample(audio.numpy(), fs*speed, fs))
+    if condition:
+        audio = conditions.apply(condition, audio, fs)
+    return audio, speed
+
+
 def normalEvents(model, path):
     """ what the normal mode gives for the whole file, computed only once """
     for folder in (common.LOCAL/"reference"/"full", common.LOCAL/"live"/"normal"):
@@ -107,12 +126,16 @@ def report(files, folder, model, realtime=False):
             continue
 
         result = common.load(saved)
-        start = result["start"]
-        begin, end = start+result.get("warmup", 0)+MARGIN[0], start+result["duration"]-MARGIN[1]
+        start, speed = result["start"], result.get("speed", 1)
+        begin, end = start+result.get("warmup", 0)+MARGIN[0], start+result["duration"]*speed-MARGIN[1]
 
-        live = [[t1+start, t2+start, *rest] for t1, t2, *rest in pairEvents(result["events"])]
-        metrics = [scoreEvents(events, path.with_suffix(".mid"), begin, end)
-                   for events in (live, normalEvents(model, path))]
+        def inFile(events):
+            """ with the times of the original file """
+            return [[t1*speed+start, t2*speed+start, *rest] for t1, t2, *rest in events]
+
+        live = inFile(pairEvents(result["events"]))
+        normal = inFile(result["normal"]) if "normal" in result else normalEvents(model, path)
+        metrics = [scoreEvents(events, path.with_suffix(".mid"), begin, end) for events in (live, normal)]
         row = [[f1(m, key) for key, _ in COLUMNS] for m in metrics]
         falseNotes = 100*(1-metrics[0]["note"][0])
 
@@ -145,6 +168,8 @@ def main():
     parser.add_argument("--warmup", type=float, default=0,
                         help="how much is played before the excerpt, without being scored (s). The loudness of the "
                              "music is not known at the beginning, DEFAULT: 0")
+    parser.add_argument("--condition", help="one of {}, or several joined by +".format(", ".join(conditions.CONDITIONS)))
+    parser.add_argument("--detune", type=float, default=0, help="how much the pitch is raised, in cents")
     parser.add_argument("--step", type=float, default=0.2, help="time between two updates (s), DEFAULT: 0.2")
     parser.add_argument("--realtime", action="store_true", help="measure the real delays, instead of --step")
     parser.add_argument("--exact", action="store_true", help="compute the whole window for each update, it is slow")
@@ -178,11 +203,15 @@ def main():
             start = max(0, args.start-args.warmup)
             warmup = args.start-start
             audio = common.readAudio(path, model().fs, start, args.duration+warmup)
+            audio, speed = degrade(audio, model().fs, args.condition, args.detune)
             live = LiveTranscriber(model(), updateInterval=0, incremental=not args.exact)
             result = playLive(live, audio, None if args.realtime else args.step)
+            if args.condition or args.detune:
+                result["normal"] = common.transcribe(model(), audio)["events"]
+            else:
+                normalEvents(model, path)
             common.save(folder/(path.stem+".json"),
-                        {"start": start, "warmup": warmup, "duration": len(audio)/model().fs, **result})
-            normalEvents(model, path)
+                        {"start": start, "warmup": warmup, "duration": len(audio)/model().fs, "speed": speed, **result})
 
     report(files, folder, model, args.realtime)
 
