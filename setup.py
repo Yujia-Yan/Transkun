@@ -28,6 +28,12 @@ extraRequirements = {
     "matplotlib",
     "seaborn"
     ],
+# the command transkunLive: the microphone and the MIDI output
+"live": [
+    "sounddevice",
+    "python-rtmidi; python_version < '3.13'",
+    "pygame-ce; python_version >= '3.13'"
+    ],
 # transkun.exportOnnx and tools/transcribe_onnx.py
 "onnx": [
     "onnx",
@@ -61,6 +67,7 @@ setuptools.setup(
     entry_points={
         'console_scripts':[
             'transkun = transkun.transcribe:main',
+            'transkunLive = transkun.transcribeLive:main',
             'transkunEval = transkun.computeMetrics:main'
         ]
     },
