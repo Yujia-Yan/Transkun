@@ -170,3 +170,29 @@ class RunningInnerProductDecoder:
             result.append(curResult[::-1])
 
         return result
+
+    def certaintyOfEnds(self, path, nLast = 4):
+        """
+        How sure it is that the last interval of each track is finished.
+
+        path -- what decode() returns
+        nLast -- an interval that lasts until one of the last nLast frames is not finished
+        returns for each track the difference between the score of the best solution, and the one of the best
+                solution where this interval is not finished. None if the track has no interval
+        """
+        result = []
+        for idx, intervals in enumerate(path):
+            if len(intervals) == 0:
+                result.append(None)
+                continue
+
+            begin = intervals[-1][0]
+            ends = torch.arange(max(begin+1, self.T-nLast), self.T)
+            if len(ends) == 0:
+                result.append(0.0)
+                continue
+
+            lasting = float(self.best[idx, begin]) + float(((self.q[idx, ends]@self.k[idx, begin])*(ends-begin)).max())
+            result.append(float(self.best[idx, self.T-1])-lasting)
+
+        return result

@@ -676,6 +676,16 @@ class Backbone(nn.Module):
 
         returns the output with shape [N, P, 8*T, D]
         """
+        hAll = self.beforeLayers(h, outputIndices, posEmbedding, slots)
+
+        for l in self.encoderLayers:
+            hAll = runLayer(l, hAll)
+
+        return self.afterLayers(hAll, len(outputIndices))
+
+
+    def beforeLayers(self, h, outputIndices, posEmbedding, slots = None):
+        """ what the first encoder layer receives, see encode """
 
         # append 1 time and 1 frequency aggregation track
         h = F.pad(h, (0,0,1,0, 1, 0))
@@ -698,14 +708,12 @@ class Backbone(nn.Module):
 
 
 
-        hAll = torch.cat( [h, hTarget], dim = -2)
+        return torch.cat( [h, hTarget], dim = -2)
 
 
-        for l in self.encoderLayers:
-            hAll = runLayer(l, hAll)
-
-
-        h, hTarget = hAll.split([h.shape[-2], hTarget.shape[-2]], dim = -2)
+    def afterLayers(self, hAll, nOutput):
+        """ the output for what the last encoder layer returns, see encode """
+        hTarget = hAll[..., -nOutput:, :]
 
         # print(hTarget.std(), hTarget.mean())
 
@@ -725,7 +733,7 @@ class Backbone(nn.Module):
             # it seems that this linear projection is good enough
             hTarget = self.upConv1dSkip(hTarget)
 
-        hTarget = hTarget.unflatten(0, (h.shape[0], len(outputIndices)))
+        hTarget = hTarget.unflatten(0, (hAll.shape[0], nOutput))
 
         hTarget = hTarget.permute(0, 1,3,2)
 

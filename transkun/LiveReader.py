@@ -3,10 +3,12 @@ Read the last seconds of music each time there is new sound, for the live mode.
 
 Both readers have the same function:
     read(samples) -- samples with shape [nChannel, nSample], that follow the previous ones
-                     returns the notes that are heard, with times in seconds since the beginning
+                     returns the notes that are heard, with times in seconds since the beginning, and for each
+                     pitch how sure it is that its last note is finished, or None when it is not known
 """
 import math
 from functools import partial
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -37,7 +39,7 @@ class WindowReader:
         frames = makeFrame(self.window.to(self.model.getDevice()), self.model.hopSize, self.model.windowSize)
         notes = self.model.transcribeFrames(frames.unsqueeze(0),
                                             lastFrameIdx = round(self.windowSize/self.model.hopSize))[0][0]
-        return moveNotes(notes, (self.nSample-self.windowSize)/self.model.fs)
+        return moveNotes(notes, (self.nSample-self.windowSize)/self.model.fs), None
 
 
 class IncrementalReader:
@@ -49,17 +51,20 @@ class IncrementalReader:
     ones that are still empty contain silence. For the slots that are not computed, the attention along the time
     uses the keys and the values that have been kept.
 
-    When the window is full, another one begins with the last seconds of music.
+    When the window is full, another one begins with the last seconds of music. It is prepared a little before, one
+    layer of the network at a time, so that no update takes much longer than the others.
     """
     framesPerSlot = 8
 
     # what a slot depends on in the convolutions that come before the transformer, in slots
     convContext = 3
 
-    def __init__(self, model, nSlot = 10, nContextSlot = 22, historyInSecond = 3):
+    def __init__(self, model, nSlot = 10, nContextSlot = 44, nPreparedAgain = 3, historyInSecond = 3):
         """
         nSlot -- how many of the last slots are computed again each time
         nContextSlot -- how many slots are kept when another window begins
+        nPreparedAgain -- how many of the slots that have been prepared are computed again when it begins, because
+                          they did not know what follows them
         historyInSecond -- how far the notes are returned
         """
         self.model = model
@@ -72,6 +77,7 @@ class IncrementalReader:
         self.hop = model.hopSize
         self.nSlot = nSlot
         self.nContextSlot = nContextSlot
+        self.nPreparedAgain = nPreparedAgain
         self.history = round(historyInSecond*model.fs/self.hop)
         self.outputIndices = torch.tensor(model.targetMIDIPitch)
 
@@ -85,58 +91,113 @@ class IncrementalReader:
         self.nSample = 0
 
         self.silence, self.normStats = self._computeSilence()
-        self._startWindow(0)
+        self.window = self._newWindow(0)
+
+        # the next window, and what remains to be computed for it
+        self.nextWindow = None
+        self.preparation = iter(())
 
     @torch.no_grad()
     def read(self, samples):
         self.sound = samples if self.sound is None else torch.cat([self.sound, samples], dim = -1)
         self.nSample += samples.shape[1]
 
-        last = (self.nSample-self.begin)//self.hop
-        if last >= self.nFrame:
-            context = self.nContextSlot*self.framesPerSlot
-            self._startWindow(self.begin+(last-context)*self.hop)
-            last = context
-
+        if self._lastFrame(self.window) >= self.nFrame:
+            self._changeWindow()
         self._forgetOldSound()
 
+        window = self.window
+        last = self._lastFrame(window)
         # the next slot already hears a part of the present
         endSlot = min(last//self.framesPerSlot+2, self.nSlotTotal)
-        firstSlot = max(0, self.nSlotDone-self.nSlot)
-        self.nSlotDone = endSlot
-        firstFrame = firstSlot*self.framesPerSlot
+        for _ in self._compute(window, window.nextSlot, endSlot, last+1):
+            pass
+        window.nextSlot = max(0, endSlot-self.nSlot)
 
-        features = self._embed(self.sound[:, max(0, self.begin-self.soundBegin):], firstSlot, endSlot, *self._level())
-        ctx = self._encode(features, firstSlot, self.memories)[:, :last+1-firstFrame]
+        self._prepareNextWindow(samples.shape[1])
 
-        self.ctx[:, firstFrame:last+1] = ctx
-        q, k, diag = self.model.scorer.project(ctx)
-        self.decoder.update(firstFrame, q, k, diag.squeeze(-1))
+        path = window.decoder.decode(since = max(0, last-self.history))
+        certainty = dict(zip(self.model.targetMIDIPitch, window.decoder.certaintyOfEnds(path)))
+        notes = self.model.describeIntervals(window.ctx[:, :last+1].unsqueeze(0), path, lastFrameIdx = last)[0][0]
 
-        path = self.decoder.decode(since = max(0, last-self.history))
-        notes = self.model.describeIntervals(self.ctx[:, :last+1].unsqueeze(0), path, lastFrameIdx = last)[0][0]
-
-        if self.begin > 0:
+        if window.begin > 0:
             # the music has begun before the window, so nothing really starts with it
             for n in notes:
                 n.hasOnset = n.hasOnset and n.start > 2*self.hop/self.model.fs
 
-        return moveNotes(notes, self.begin/self.model.fs)
+        return moveNotes(notes, window.begin/self.model.fs), certainty
 
-    def _startWindow(self, begin):
+    def _lastFrame(self, window):
+        return (self.nSample-window.begin)//self.hop
+
+    def _newWindow(self, begin):
         """ begin -- the first sample of the window """
-        self.begin = begin
-        self.nSlotDone = 0
-        self.memories = {layer: memory.copy() for layer, memory in self.silence.items()}
-
-        size = self.model.scorer.size*self.model.scorer.expansionFactor
+        size = self.model.scorer.size
         nTrack = len(self.outputIndices)
-        self.ctx = torch.zeros(nTrack, self.nFrame, self.model.scorer.size)
-        self.decoder = RunningInnerProductDecoder(nTrack, self.nFrame, size)
+        return SimpleNamespace(begin = begin,
+                               memories = {layer: memory.copy() for layer, memory in self.silence.items()},
+                               ctx = torch.zeros(nTrack, self.nFrame, size),
+                               decoder = RunningInnerProductDecoder(nTrack, self.nFrame, size*self.model.scorer.expansionFactor),
+                               # the first slot that has to be computed
+                               nextSlot = 0)
+
+    def _prepareNextWindow(self, step):
+        """
+        step -- the number of new samples of this update, the next ones are probably similar
+        """
+        if self.nextWindow is not None:
+            next(self.preparation, None)
+            return
+
+        # see _compute. The updates take longer during the preparation, about 1.5 times
+        nUpdate = len(self.backbone.encoderLayers)+2
+        remaining = self.nFrame-self._lastFrame(self.window)
+        if remaining*self.hop > 1.5*(nUpdate+1)*step:
+            return
+
+        self.nextWindow = self._newWindow(self.window.begin+(self.nFrame-self.nContextSlot*self.framesPerSlot)*self.hop)
+
+        # only the slots for which all the sound is known
+        nReady = max(0, self._lastFrame(self.nextWindow)//self.framesPerSlot-1)
+        if nReady > 0:
+            self.nextWindow.nextSlot = max(0, nReady-self.nPreparedAgain)
+            self.preparation = self._compute(self.nextWindow, 0, nReady, nReady*self.framesPerSlot)
+
+    def _changeWindow(self):
+        if self.nextWindow is not None:
+            # what has not been done in time
+            for _ in self.preparation:
+                pass
+            self.window = self.nextWindow
+        self.nextWindow = None
+        self.preparation = iter(())
+
+        last = self._lastFrame(self.window)
+        if last >= self.nFrame:
+            # there was too much new sound to prepare anything
+            self.window = self._newWindow(self.window.begin+(last-self.nContextSlot*self.framesPerSlot)*self.hop)
+
+    def _compute(self, window, firstSlot, endSlot, endFrame):
+        """
+        Compute some slots of a window, whose results are used up to endFrame. This is a generator that has to be
+        consumed. It stops after the convolutions and after each layer.
+        """
+        sound = self.sound[:, max(0, window.begin-self.soundBegin):]
+        features = self._embed(sound, firstSlot, endSlot, *self._level())
+        yield
+
+        for h in self._encode(features, firstSlot, window.memories):
+            yield
+
+        firstFrame = firstSlot*self.framesPerSlot
+        ctx = h[:, :endFrame-firstFrame]
+        window.ctx[:, firstFrame:endFrame] = ctx
+        q, k, diag = self.model.scorer.project(ctx)
+        window.decoder.update(firstFrame, q, k, diag.squeeze(-1))
 
     def _forgetOldSound(self):
         """ the present window is needed, and the last seconds for the level """
-        excess = min(self.begin, self.nSample-self.windowSize)-self.soundBegin
+        excess = min(self.window.begin, self.nSample-self.windowSize)-self.soundBegin
         if excess > self.windowSize//4:
             self.sound = self.sound[:, excess:].clone()
             self.soundBegin += excess
@@ -190,16 +251,20 @@ class IncrementalReader:
         return x.unfold(-1, size, self.hop)
 
     def _encode(self, features, firstSlot, memories):
-        """ returns the output for the frames of these slots, with shape [P, T, D] """
+        """
+        Same as Backbone.encode, as a generator that stops after each layer. The last value is the output for the
+        frames of these slots, with shape [P, T, D].
+        """
         # position 0 is the aggregation track
         slots = torch.cat([torch.zeros(1, dtype = torch.long),
                            torch.arange(firstSlot, firstSlot+features.shape[1])+1])
 
-        return self.backbone.encode(
-                features, self.outputIndices,
-                posEmbedding = lambda builder, *coords: builder(*coords),
-                runLayer = lambda layer, h: layer(h, rememberT = partial(memories[layer].update, slots)),
-                slots = slots)[0]
+        h = self.backbone.beforeLayers(features, self.outputIndices, lambda builder, *coords: builder(*coords), slots)
+        for layer in self.backbone.encoderLayers:
+            h = layer(h, rememberT = partial(memories[layer].update, slots))
+            yield h
+
+        yield self.backbone.afterLayers(h, len(self.outputIndices))[0]
 
     @torch.no_grad()
     def _computeSilence(self):
@@ -213,7 +278,8 @@ class IncrementalReader:
 
         memories = {layer: AttentionMemory(self.nSlotTotal+1) for layer in self.backbone.encoderLayers}
         features = self._embed(sound, 0, self.nSlotTotal, float(padded.mean()), float(padded.std()))
-        self._encode(features, 0, memories)
+        for _ in self._encode(features, 0, memories):
+            pass
         return memories, self.normStats
 
 

@@ -211,6 +211,39 @@ def test_running_decoder_without_any_event():
     assert decoder.decode() == [[], [], []]
 
 
+def test_certainty_of_the_ends():
+    q, k, diag = randomVectors(60, 30, seed=6)
+    # nothing ends in the last frames of the first tracks
+    q[:15, 40:] = 0
+    diag[:15, 40:] = -1
+    decoder = RunningInnerProductDecoder(30, 60, q.shape[-1])
+    decoder.update(0, q, k, diag)
+    paths = decoder.decode()
+    result = decoder.certaintyOfEnds(paths, nLast=5)
+
+    table = scoreTable(q, k, diag)
+    nFinished = 0
+    for idx, path in enumerate(paths):
+        score = table[:, :, idx].tolist()
+        begin, end = path[-1]
+        # the best total before this interval, then the interval lasts until one of the last frames
+        before = bestTotal([row[:begin+1] for row in score[:begin+1]])
+        lasting = max([before+score[t][begin] for t in range(max(begin+1, 55), 60)], default=bestTotal(score))
+        assert result[idx] == pytest.approx(bestTotal(score)-lasting, abs=1e-3)
+        assert result[idx] > -1e-3
+        nFinished += end < 55
+    assert 5 < nFinished < 30
+
+
+def test_certainty_without_interval():
+    decoder = RunningInnerProductDecoder(2, 20, 4)
+    q = torch.ones(2, 20, 4)
+    diag = -torch.ones(2, 20)
+    diag[1, 19] = 3    # a single frame, at the end
+    decoder.update(0, q, -q, diag)
+    assert decoder.certaintyOfEnds(decoder.decode()) == [None, 0.0]
+
+
 def test_running_decoder_refuses_a_gap():
     decoder = RunningInnerProductDecoder(1, 10, 4)
     with pytest.raises(AssertionError, match="follow"):

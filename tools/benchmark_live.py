@@ -107,8 +107,8 @@ def report(files, folder, model, realtime=False):
             continue
 
         result = common.load(saved)
-        start, end = result["start"], result["start"]+result["duration"]
-        begin, end = start+MARGIN[0], end-MARGIN[1]
+        start = result["start"]
+        begin, end = start+result.get("warmup", 0)+MARGIN[0], start+result["duration"]-MARGIN[1]
 
         live = [[t1+start, t2+start, *rest] for t1, t2, *rest in pairEvents(result["events"])]
         metrics = [scoreEvents(events, path.with_suffix(".mid"), begin, end)
@@ -142,6 +142,9 @@ def main():
     parser.add_argument("--name", default="current", help="name under which the results are saved")
     parser.add_argument("--start", type=float, default=45, help="beginning of the excerpt (s), DEFAULT: 45")
     parser.add_argument("--duration", type=float, default=24, help="length of the excerpt (s), DEFAULT: 24")
+    parser.add_argument("--warmup", type=float, default=0,
+                        help="how much is played before the excerpt, without being scored (s). The loudness of the "
+                             "music is not known at the beginning, DEFAULT: 0")
     parser.add_argument("--step", type=float, default=0.2, help="time between two updates (s), DEFAULT: 0.2")
     parser.add_argument("--realtime", action="store_true", help="measure the real delays, instead of --step")
     parser.add_argument("--exact", action="store_true", help="compute the whole window for each update, it is slow")
@@ -172,10 +175,13 @@ def main():
     if not args.report:
         from transkun.Live import LiveTranscriber
         for path in files:
-            audio = common.readAudio(path, model().fs, args.start, args.duration)
+            start = max(0, args.start-args.warmup)
+            warmup = args.start-start
+            audio = common.readAudio(path, model().fs, start, args.duration+warmup)
             live = LiveTranscriber(model(), updateInterval=0, incremental=not args.exact)
             result = playLive(live, audio, None if args.realtime else args.step)
-            common.save(folder/(path.stem+".json"), {"start": args.start, "duration": len(audio)/model().fs, **result})
+            common.save(folder/(path.stem+".json"),
+                        {"start": start, "warmup": warmup, "duration": len(audio)/model().fs, **result})
             normalEvents(model, path)
 
     report(files, folder, model, args.realtime)
