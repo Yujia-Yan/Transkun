@@ -113,12 +113,24 @@ def test_nothing_is_left_out_when_the_updates_are_rare():
     assert [e[1] for e in follow(readings) if e[0] == "noteOn"] == [3.2, 5.0]
 
 
-@pytest.mark.parametrize("nReading", [1, 2, 5, 40])
+def test_note_read_again_as_two_notes_is_not_repeated():
+    # the pedal has been released at 1.8, then the model finds that it was also released at 1.3
+    readings = [(1.2, [note(1.0, 1.2, PEDAL, hasOffset=False)]), (2.1, [note(1.0, 1.8, PEDAL)]),
+                (2.2, [note(1.0, 1.3, PEDAL), note(1.35, 1.8, PEDAL)])]
+    assert follow(readings) == [("pedalOn", 1.0, PEDAL, 1.2), ("pedalOff", 1.8, PEDAL, 2.1)]
+
+
+def test_new_note_never_starts_before_the_end_that_has_been_sent():
+    readings = [(1.6, [note(1.0, 1.31)]), (1.7, [note(1.0, 1.28), note(1.29, 1.7, hasOffset=False)])]
+    assert follow(readings) == [("noteOn", 1.0, 60, 1.6), ("noteOff", 1.31, 60, 1.6), ("noteOn", 1.31, 60, 1.7)]
+
+
+@pytest.mark.parametrize("nReading", [1, 2, 5, 40, 400])
 def test_events_are_consistent_with_random_readings(nReading):
     generator = torch.Generator().manual_seed(nReading)
     rand = lambda: torch.rand(1, generator=generator).item()
     tracker = EventTracker()
-    held = {}
+    held, released = {}, {}
     events = []
     for i in range(nReading):
         now = 1+i*0.2
@@ -135,9 +147,11 @@ def test_events_are_consistent_with_random_readings(nReading):
     for e in events:
         if e.type.endswith("On"):
             assert e.pitch not in held
+            assert e.time >= released.get(e.pitch, 0)
             held[e.pitch] = e.time
         else:
             assert e.time > held.pop(e.pitch)
+            released[e.pitch] = e.time
     assert not held
 
 
@@ -166,7 +180,7 @@ def samples(begin, end):
 
 
 def playScripted(played, times, stereo=False, **options):
-    live = LiveTranscriber(scriptedModel(played), **options)
+    live = LiveTranscriber(scriptedModel(played), incremental=False, **options)
     events = []
     for begin, end in zip([0]+times, times):
         x = samples(begin, end)
@@ -191,20 +205,20 @@ def test_music_is_followed_with_any_block_size(step, stereo):
 def test_model_always_gets_a_whole_window():
     _, live = playScripted(PLAYED, [0.5, 1.0, 9.0])
     nFrame = 691
-    assert {shape for shape, _ in live.model.windows} == {torch.Size([1, 1, nFrame, 4096])}
+    assert {shape for shape, _ in live.reader.model.windows} == {torch.Size([1, 1, nFrame, 4096])}
     # the same as in TransKun.transcribe()
-    assert {last for _, last in live.model.windows} == {689}
+    assert {last for _, last in live.reader.model.windows} == {689}
 
 
 def test_small_blocks_are_grouped():
     times = [0.01*(i+1) for i in range(100)]
     _, live = playScripted([], times, updateInterval=0.1)
     # one update every 0.1 s, and one for stop()
-    assert len(live.model.windows) in (10, 11)
+    assert len(live.reader.model.windows) in (10, 11)
 
 
 def test_stop_without_sound():
-    live = LiveTranscriber(scriptedModel([]))
+    live = LiveTranscriber(scriptedModel([]), incremental=False)
     assert live.stop() == []
 
 

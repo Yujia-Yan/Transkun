@@ -82,3 +82,91 @@ def decodeInnerProduct(q, k, diag, forcedStartPos = None, blockSize = 64):
         result.append(curResult)
 
     return result
+
+
+class RunningInnerProductDecoder:
+    """
+    Same as decodeInnerProduct, for a sequence that gets longer and whose last frames can still change.
+
+    The search goes from the first frame to the last one, so what has been found for the frames that do not change
+    is kept.
+    """
+    def __init__(self, nTrack, maxT, size):
+        self.q = torch.zeros(nTrack, maxT, size)
+        self.k = torch.zeros(nTrack, maxT, size)
+        self.T = 0
+
+        # the best score of the frames from the first one to each frame
+        self.best = np.zeros((nTrack, maxT), dtype = np.float32)
+
+        # the beginning of the interval that ends at each frame in the best solution, -1 if there is none
+        self.intervalBegin = np.full((nTrack, maxT), -1, dtype = np.int64)
+        self.hasSingle = np.zeros((nTrack, maxT), dtype = bool)
+
+        # the last frame at which something ends in the best solution, up to each frame. -1 if there is none
+        self.lastEnd = np.full((nTrack, maxT), -1, dtype = np.int64)
+
+    @torch.no_grad()
+    def update(self, begin, q, k, diag):
+        """
+        Replace the frames from begin on. The arguments are the ones of decodeInnerProduct, for these frames.
+        """
+        assert begin <= self.T, "the frames must follow the previous ones"
+        n = q.shape[1]
+        self.T = T = begin+n
+        self.q[:, begin:T] = q
+        self.k[:, begin:T] = k
+
+        diag = diag.float().cpu().numpy()
+        single = np.maximum(diag, 0)
+        self.hasSingle[:, begin:T] = diag>0
+
+        # [nTrack, end-begin, beginning of the interval]
+        score = torch.bmm(self.q[:, begin:T], self.k[:, :T].transpose(1, 2))
+        frames = torch.arange(T, dtype = torch.float)
+        score *= frames[begin:].unsqueeze(1) - frames.unsqueeze(0)
+        score = score.numpy()
+
+        for t in range(begin, T):
+            i = t-begin
+            self.intervalBegin[:, t] = -1
+
+            if t == 0:
+                self.best[:, 0] = single[:, 0]
+            else:
+                candidates = self.best[:, :t] + score[:, i, :t]
+                bestCandidate = candidates.max(axis = 1)
+                skip = self.best[:, t-1]
+
+                tracks = np.flatnonzero(bestCandidate > skip)
+                if len(tracks)>0:
+                    self.intervalBegin[tracks, t] = candidates[tracks].argmax(axis = 1)
+
+                self.best[:, t] = np.maximum(bestCandidate, skip) + single[:, i]
+
+            something = self.hasSingle[:, t] | (self.intervalBegin[:, t] >= 0)
+            self.lastEnd[:, t] = np.where(something, t, self.lastEnd[:, t-1] if t>0 else -1)
+
+    def decode(self, since = 0):
+        """
+        returns the best intervals of each track, that end at the frame since or after it
+        """
+        result = []
+        for idx in range(len(self.best)):
+            curResult = []
+            t = int(self.lastEnd[idx, self.T-1]) if self.T>0 else -1
+
+            while t >= since:
+                if self.hasSingle[idx, t]:
+                    curResult.append((t, t))
+
+                begin = int(self.intervalBegin[idx, t])
+                if begin >= 0:
+                    curResult.append((begin, t))
+                    t = int(self.lastEnd[idx, begin])
+                else:
+                    t = int(self.lastEnd[idx, t-1]) if t>0 else -1
+
+            result.append(curResult[::-1])
+
+        return result

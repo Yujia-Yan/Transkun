@@ -1,2 +1,2 @@
 from .NeuralSemiCRFInterval import NeuralSemiCRFInterval
-from .InnerProductDecoder import decodeInnerProduct
+from .InnerProductDecoder import decodeInnerProduct, RunningInnerProductDecoder

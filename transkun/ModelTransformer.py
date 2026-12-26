@@ -572,12 +572,26 @@ class TransKun(torch.nn.Module):
         # also get the last position for each path for forced decoding
         if onsetBound is not None:
             path = [[e for e in _ if e[0]<onsetBound] for _ in path]
-        
+
+        return self.describeIntervals(ctxBatch, path, velocityCriteron, lastFrameIdx)
 
 
+    def describeIntervals(self, ctxBatch, path, velocityCriteron = "hamming", lastFrameIdx = None):
+        """
+        Predict the attributes of the decoded intervals.
 
+        ctxBatch -- the output of computeContext
+        path -- the intervals of each track, as a list of (begin, end) in frames
+        lastFrameIdx -- the frame from which an interval is considered as unfinished
 
-        # then predict attributes associated with frames
+        returns the notes of each element of the batch, and the last position of each track for forced decoding
+        """
+        device = ctxBatch.device
+        nBatch = ctxBatch.shape[0]
+        nSymbols = len(self.targetMIDIPitch)
+
+        if lastFrameIdx is None:
+            lastFrameIdx = ctxBatch.shape[-2]-1
 
         # obtain segment features
 

@@ -18,7 +18,7 @@ from typing import Optional
 import torch
 
 from .Data import Note
-from .Util import makeFrame
+from .LiveReader import IncrementalReader, WindowReader
 
 
 @dataclass
@@ -63,8 +63,9 @@ class EventTracker:
         self.held = {}
         self.lastSeen = {}
 
-        # the start of the last note that has been sent, for each pitch
+        # the start and the end of the last note that has been sent, for each pitch
         self.lastStart = {}
+        self.lastEnd = {}
 
         self.lastUpdate = 0.0
 
@@ -90,16 +91,16 @@ class EventTracker:
                 self._followHeld(track, pitch, now, endDelay, events)
 
             for n in track:
-                isNew = n.hasOnset and n.start > self.lastStart.get(pitch, -float("inf"))+self.sameStart
-                if not isNew or not self.lastUpdate-self.maxDelay <= n.start <= now-startDelay:
+                if not self._isNew(n) or not self.lastUpdate-self.maxDelay <= n.start <= now-startDelay:
                     continue
 
                 if pitch in self.held:
                     self._release(pitch, min(self.held[pitch].end, n.start), events)
 
-                self._send("On", n.start, pitch, events, n.velocity)
-                self.held[pitch] = Note(n.start, n.end, pitch, n.velocity)
-                self.lastStart[pitch] = n.start
+                start = max(n.start, self.lastEnd.get(pitch, 0))
+                self._send("On", start, pitch, events, n.velocity)
+                self.held[pitch] = Note(start, n.end, pitch, n.velocity)
+                self.lastStart[pitch] = start
                 self.lastSeen[pitch] = now
 
                 if n.hasOffset and n.end <= now-endDelay:
@@ -114,6 +115,12 @@ class EventTracker:
         for pitch in sorted(self.held):
             self._release(pitch, self.held[pitch].end, events)
         return self._sorted(events)
+
+    def _isNew(self, note):
+        """ a note that has already been sent can be read again as several shorter ones, which are not new """
+        previousStart = self.lastStart.get(note.pitch, -float("inf"))
+        previousEnd = self.lastEnd.get(note.pitch, -float("inf"))
+        return note.hasOnset and note.start > previousStart+self.sameStart and note.start > previousEnd-self.sameStart
 
     def _followHeld(self, track, pitch, now, endDelay, events):
         held = self.held[pitch]
@@ -136,7 +143,9 @@ class EventTracker:
 
     def _release(self, pitch, end, events):
         held = self.held.pop(pitch)
-        self._send("Off", max(end, held.start+0.01), pitch, events)
+        end = max(end, held.start+0.01)
+        self._send("Off", end, pitch, events)
+        self.lastEnd[pitch] = end
 
     def _send(self, action, time, pitch, events, velocity = None):
         kind = "note" if pitch >= 0 else "pedal"
@@ -148,27 +157,31 @@ class EventTracker:
 
 
 class LiveTranscriber:
-    def __init__(self, model, updateInterval = 0.1, **options):
+    def __init__(self, model, updateInterval = 0.1, incremental = None, **options):
         """
         model -- a model returned by loadModel()
         updateInterval -- the least amount of new sound, in seconds, that is worth reading the music again
+        incremental -- only compute what is new, which is much faster and slightly less accurate.
+                       DEFAULT: True on the CPU. The other devices only support False
         options -- the arguments of EventTracker
         """
-        self.model = model
-        self.fs = model.fs
-        self.tracker = EventTracker(**options)
+        if incremental is None:
+            incremental = model.getDevice().type == "cpu"
 
-        # the last seconds of sound, that begin with silence
-        self.windowSize = round(model.segmentSizeInSecond*model.fs)
-        self.window = None
+        self.fs = model.fs
+        self.reader = IncrementalReader(model) if incremental else WindowReader(model)
+        self.tracker = EventTracker(**options)
 
         self.minStep = max(1, round(updateInterval*model.fs))
         # when the caller is late, the notes must still be found before they leave the window
-        self.maxStep = self.windowSize//4
+        self.maxStep = round(model.segmentSizeInSecond*model.fs/8)
 
         self.pending = []
         self.nPending = 0
         self.nSample = 0
+
+        # the last reading
+        self.notes = []
 
     def feed(self, samples):
         """
@@ -188,44 +201,21 @@ class LiveTranscriber:
 
     def stop(self):
         """ returns the last events. All the notes and pedals are released """
-        return self._readPending(final = True) + self.tracker.close()
+        if self.nPending > 0:
+            events = self._readPending(final = True)
+        else:
+            events = self.tracker.update(self.notes, self.nSample/self.fs, final = True)
+        return events + self.tracker.close()
 
+    @torch.no_grad()
     def _readPending(self, final = False):
-        samples = torch.cat(self.pending, dim = -1) if self.nPending > 0 else None
+        chunks = torch.cat(self.pending, dim = -1).split(self.maxStep, dim = -1)
         self.pending = []
         self.nPending = 0
 
         events = []
-        if samples is not None:
-            chunks = samples.split(self.maxStep, dim = -1)
-            for i, chunk in enumerate(chunks):
-                self._append(chunk)
-                events += self._update(final and i == len(chunks)-1)
-        elif final and self.window is not None:
-            events += self._update(final)
+        for i, chunk in enumerate(chunks):
+            self.nSample += chunk.shape[1]
+            self.notes = self.reader.read(chunk)
+            events += self.tracker.update(self.notes, self.nSample/self.fs, final and i == len(chunks)-1)
         return events
-
-    def _append(self, chunk):
-        if self.window is None:
-            self.window = torch.zeros(chunk.shape[0], self.windowSize)
-        self.window = torch.cat([self.window[:, chunk.shape[1]:], chunk], dim = -1)
-        self.nSample += chunk.shape[1]
-
-    @torch.no_grad()
-    def _update(self, final):
-        now = self.nSample/self.fs
-        beginTime = now-self.windowSize/self.fs
-
-        notes = self._read()
-        for n in notes:
-            n.start += beginTime
-            n.end += beginTime
-
-        return self.tracker.update(notes, now, final)
-
-    def _read(self):
-        """ the notes in the window, with times that are relative to its beginning """
-        frames = makeFrame(self.window.to(self.model.getDevice()), self.model.hopSize, self.model.windowSize)
-        notes, _ = self.model.transcribeFrames(frames.unsqueeze(0),
-                                               lastFrameIdx = round(self.windowSize/self.model.hopSize))
-        return notes[0]

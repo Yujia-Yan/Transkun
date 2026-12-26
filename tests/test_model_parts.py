@@ -4,6 +4,7 @@ Parts of the model that do not need audio.
 import json
 import math
 import warnings
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ import torch.nn.functional as F
 
 import transkun
 from transkun.Data import Note
-from transkun.LayersTransformer import Backbone, MultiHeadAttentionKernel
+from transkun.LayersTransformer import AttentionMemory, Backbone, MultiHeadAttentionKernel
 from transkun.ModelTransformer import ModelConfig, TransKun
 from transkun.Util import MelSpectrum, melFilterBank
 
@@ -112,6 +113,39 @@ def test_position_embeddings_can_be_kept_between_calls():
         assert torch.equal(model(x, indices, posEmbedCache=cache), model(x, indices))
     # for the frequencies of the input, then for the positions at the two lengths
     assert len(cache) == 5
+
+
+@torch.no_grad()
+def test_a_part_of_the_time_can_be_computed_again():
+    model = smallBackbone(True).eval()
+    indices = torch.tensor([-64, 60, 61])
+    x = torch.randn(1, 11, 5, 32)      # 11 slots, after the convolutions
+    simple = lambda builder, *coords: builder(*coords)
+    whole = model.encode(x, indices, simple, lambda layer, h: layer(h))
+    assert whole.shape == (1, 3, 88, 8)
+
+    memories = {layer: AttentionMemory(12) for layer in model.encoderLayers}
+
+    def encodePart(x, begin):
+        # the aggregation track is always computed
+        slots = torch.tensor([0, *range(begin+1, begin+1+x.shape[1])])
+        return model.encode(x, indices, simple,
+                            lambda layer, h: layer(h, rememberT=partial(memories[layer].update, slots)), slots)
+
+    # wrong values for the last slots, then the right ones
+    changed = x.clone()
+    changed[:, 7:] += 1
+    assert not torch.allclose(encodePart(changed, 0), whole, atol=1e-3)
+    encodePart(x[:, 7:], 7)
+    copies = {layer: memory.copy() for layer, memory in memories.items()}
+
+    # the slots before were computed with the wrong ones, they need to be computed again
+    encodePart(x, 0)
+    assert torch.allclose(encodePart(x[:, 7:], 7), whole[:, :, 56:], atol=1e-5)
+    assert torch.allclose(encodePart(x[:, 2:5], 2), whole[:, :, 16:40], atol=1e-5)
+
+    # a copy does not change with the original
+    assert any(not torch.equal(copies[layer].k, memories[layer].k) for layer in memories)
 
 
 def smallModel():

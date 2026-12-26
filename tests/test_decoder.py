@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import transkun.CRF
-from transkun.CRF import NeuralSemiCRFInterval, decodeInnerProduct
+from transkun.CRF import NeuralSemiCRFInterval, RunningInnerProductDecoder, decodeInnerProduct
 from transkun.LayersTransformer import ScaledInnerProductIntervalScorer
 from transkun.ModelTransformer import ModelConfig, TransKun
 
@@ -154,6 +154,67 @@ def test_light_decoder_without_any_event():
 def test_light_decoder_with_a_single_frame():
     q = torch.ones(2, 1, 4)
     assert decodeInnerProduct(q, q, torch.tensor([[1.0], [-1.0]])) == [[(0, 0)], []]
+
+
+def runInSteps(vectors, steps, nChanged):
+    """
+    Give the frames in several steps. The last nChanged frames of each step are wrong, and given again correctly by
+    the next one, as when the music that follows is not known yet.
+    """
+    q, k, diag = vectors
+    nTrack, T, size = q.shape
+    decoder = RunningInnerProductDecoder(nTrack, T, size)
+    gen = torch.Generator().manual_seed(0)
+
+    previous = 0
+    for end in steps:
+        begin = max(0, previous-nChanged)
+        part = [v[:, begin:end].clone() for v in vectors]
+        if end < T:
+            for v in part:
+                v[:, -nChanged:] += torch.randn(v[:, -nChanged:].shape, generator=gen)
+        decoder.update(begin, *part)
+        previous = end
+    return decoder
+
+
+@pytest.mark.parametrize("T", [1, 2, 3, 65, 200])
+@pytest.mark.parametrize("step", [1, 7, 60, 1000])
+def test_running_decoder_gives_the_same_result(T, step):
+    vectors = randomVectors(T, 12, seed=T)
+    decoder = runInSteps(vectors, [*range(step, T, step), T], nChanged=10)
+    assert decoder.decode() == decodeInnerProduct(*vectors)
+
+
+def test_running_decoder_at_each_step():
+    # not only at the end: what is found is always the best for the frames that are known
+    q, k, diag = randomVectors(90, 8, seed=2)
+    decoder = RunningInnerProductDecoder(8, 90, q.shape[-1])
+    for end in range(10, 91, 10):
+        decoder.update(end-10, *[v[:, end-10:end] for v in (q, k, diag)])
+        assert decoder.decode() == decodeInnerProduct(q[:, :end], k[:, :end], diag[:, :end])
+
+
+@pytest.mark.parametrize("since", [0, 1, 57, 119, 120])
+def test_running_decoder_can_return_the_last_intervals(since):
+    vectors = randomVectors(120, 10, seed=4)
+    decoder = runInSteps(vectors, [50, 120], nChanged=5)
+    expected = [[e for e in path if e[1] >= since] for path in decodeInnerProduct(*vectors)]
+    assert decoder.decode(since) == expected
+
+
+def test_running_decoder_without_any_event():
+    q = torch.ones(3, 90, 4)
+    decoder = RunningInnerProductDecoder(3, 90, 4)
+    assert decoder.decode() == [[], [], []]
+    decoder.update(0, q, -q, -torch.ones(3, 90))
+    assert decoder.decode() == [[], [], []]
+
+
+def test_running_decoder_refuses_a_gap():
+    decoder = RunningInnerProductDecoder(1, 10, 4)
+    with pytest.raises(AssertionError, match="follow"):
+        decoder.update(3, torch.ones(1, 2, 4), torch.ones(1, 2, 4), torch.ones(1, 2))
 
 
 def test_scorer_matches_its_projection():
